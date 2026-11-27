@@ -703,7 +703,7 @@ test('startup navigation waits for native readiness and settles before revealing
       let hostRequested = false;
       let refreshRequested = false;
       let rebuilds = 0;
-      let startupContentHandled = false;
+      let startupErrorsHandled = false;
       const openedStatuses = [];
       const window = { location: { search: '' }, audioPreferences: { useWasmDsp: !disabled },
         electronAPI: {}, addEventListener() {}, removeEventListener() {},
@@ -730,7 +730,6 @@ test('startup navigation waits for native readiness and settles before revealing
       const sources = new VisualizerSources(audioManager);
       assert.equal(sources.getStatus(), disabled ? 'disabled' : 'unavailable');
       const context = { window, document, console, MIC_DENIED_PREFIX: 'Audio Error: Microphone',
-        isAndroidHost: () => false,
         displayAppVersion: async () => {}, waitForStylesheets: async () => {},
         requestAnimationFrame: callback => queueMicrotask(callback) };
       vm.runInNewContext(`this.App = class { ${['initialize', 'applyStartupViewPreference',
@@ -753,10 +752,9 @@ test('startup navigation waits for native readiness and settles before revealing
         pluginManager: { loadPlugins: () => pluginsLoaded.promise },
         initializeAudioWorklet: async () => true,
         initializeAndBuildPipeline: async () => { assert.equal(await audioManager.rebuildPipeline(), ''); return true; },
-        setupEventListeners() {}, handleErrors() {}, scheduleDeferredStartupTasks() {},
+        setupEventListeners() {}, handleErrors() { startupErrorsHandled = true; }, scheduleDeferredStartupTasks() {},
         hasSavedPipelineState: async () => true,
-        maybeStartOnboardingTour: async () => {},
-        processCommandLineArguments: async () => { startupContentHandled = true; } });
+        maybeStartOnboardingTour: async () => {} });
       window.app = app;
       const initialized = app.initialize();
       assert.deepEqual(openedStatuses, [], 'no navigation while plugin definitions load');
@@ -773,7 +771,7 @@ test('startup navigation waits for native readiness and settles before revealing
       rebuiltInfo.resolve({ dspReady, contextGeneration: 7 });
       if (startupView === 'visualizer') {
         await until(() => openedStatuses.length === 1);
-        assert.equal(startupContentHandled, true);
+        assert.equal(startupErrorsHandled, true);
         assert.deepEqual(openedStatuses, [disabled ? 'disabled' : dspReady ? 'ready' : 'unavailable']);
         assert.equal(document.documentElement.classList.contains('app-starting'), true);
         assert.notEqual(app.initialized, true);
@@ -1331,6 +1329,82 @@ class Element {
 const flatten = node => [node, ...node.children.flatMap(flatten)];
 const byClass = (node, name) => flatten(node).find(item => item.classList.contains(name));
 
+function diagnosticDialogFixture() {
+  const body = new Element('body');
+  const document = {
+    body,
+    createElement: tag => Object.assign(new Element(tag), { focus() { document.activeElement = this; } }),
+    getElementById: id => flatten(body).find(element => element.id === id)
+  };
+  const button = label => flatten(body).find(element => element.tagName === 'BUTTON' && element.textContent === label);
+  const invocations = [];
+  const activeTimers = new Set();
+  const win = {
+    document,
+    setInterval(callback) { invocations.push(callback); activeTimers.add(callback); return callback; },
+    clearInterval(timer) { activeTimers.delete(timer); }
+  };
+  return { win, body, button, invocations, activeTimers };
+}
+
+test('closing Diagnostics during collection never starts refresh or saves a report', async t => {
+  const { openDiagnosticDialog } = await assetModule('js/diagnostics/diagnostic-dialog.js');
+  const log = t.mock.method(console, 'error', () => {});
+  for (const collectionFails of [false, true]) {
+    const { win, body, button, invocations } = diagnosticDialogFixture();
+    const origin = win.document.createElement('button');
+    origin.focus();
+    const initial = Promise.withResolvers();
+    const opening = openDiagnosticDialog({ win, collect: () => initial.promise,
+      save: () => assert.fail('Closing the dialog must never save a diagnostic file') });
+    assert.equal(button('Save').disabled, true);
+    await button('Close').click();
+    assert.equal(win.document.activeElement, origin);
+    assert.equal(body.children.length, 0);
+    if (collectionFails) initial.reject(new Error('The collector has stopped'));
+    else initial.resolve({ summary: 'Host status', text: 'Report contents' });
+    await opening;
+    assert.equal(invocations.length, 0);
+  }
+  assert.equal(log.mock.callCount(), 0);
+});
+
+test('Diagnostics keeps the preview stable during refresh and handles save cancellation', async () => {
+  const { openDiagnosticDialog } = await assetModule('js/diagnostics/diagnostic-dialog.js');
+  const { win, body, button, invocations, activeTimers } = diagnosticDialogFixture();
+  const file = { name: 'mixwright-diagnostics.txt', summary: 'Host status', text: 'Report contents' };
+  let collects = 0;
+  const attemptedSaves = [];
+  await openDiagnosticDialog({ win,
+    collect: async () => (++collects === 1 ? file : { summary: 'Updated status', text: 'A newer report' }),
+    save: async snapshot => { attemptedSaves.push(snapshot); return null; }
+  });
+  const preview = flatten(body).find(element => element.tagName === 'PRE');
+  assert.equal(preview.textContent, file.text);
+  assert.equal(byClass(body, 'diagnostic-summary').textContent, file.summary);
+  assert.equal(attemptedSaves.length, 0);
+  await invocations[0]();
+  assert.equal(byClass(body, 'diagnostic-summary').textContent, 'Updated status');
+  assert.equal(preview.textContent, file.text);
+  await button('Save').click();
+  assert.deepEqual(attemptedSaves, [file]);
+  assert.equal(byClass(body, 'backup-restore-status').textContent, '');
+  assert.equal(button('Save').disabled, false);
+  await button('Close').click();
+  assert.equal(activeTimers.size, 0);
+});
+
+test('Diagnostics reports a collection failure before offering file export', async t => {
+  const { openDiagnosticDialog } = await assetModule('js/diagnostics/diagnostic-dialog.js');
+  const { win, body, button, invocations } = diagnosticDialogFixture();
+  t.mock.method(console, 'error', () => {});
+  await openDiagnosticDialog({ win, collect: async () => { throw new Error('Collector not available'); },
+    save: () => assert.fail('Collection failed before a file was available') });
+  assert.match(byClass(body, 'diagnostic-summary').textContent, /could not be collected/i);
+  assert.equal(button('Save').disabled, true);
+  assert.equal(invocations.length, 0);
+});
+
 test('effect counts follow the current language when listing, searching, and clearing search', async () => {
   const { PluginListManager } = await assetModule('js/ui/plugin-list-manager.js');
   const { SearchManager } = await assetModule('js/ui/plugin-list/search-manager.js');
@@ -1679,6 +1753,88 @@ test('bundled Pitch Meter scopes telemetry counters and fences to the native sou
   send(3, 1, 1, 0.01, 77);
   assert.equal(pitch.currentNote, 'E5', 'older generations still fail after replacement');
   pitch.disposeDspTelemetrySubscription();
+});
+
+test('Visualizer modulation and the Rhythm Analyzer effect use the host beat on audio-only tracks', async () => {
+  const { VisualizerSources } = await assetModule('js/visualizer/visualizer-sources.js');
+  const beatAt = seconds => ({ quarter: 12.25 + (seconds - 20) * 2, bpm: 120 });
+  let presentation = { clockSource: {}, position: 20, playing: true, speed: 1, beat: beatAt(20), beatAt };
+  const audioManager = { getHostBeatPresentation: () => presentation, getTelemetryLeadSeconds: () => 0.125 };
+  const sources = {
+    audioManager,
+    getMidiPresentation: () => null,
+    modulatorKeys: { beat: true },
+    modulators: { beat: { period: 0.4, phase: 0.5, lastTime: Infinity } }
+  };
+  const modulation = () => VisualizerSources.prototype.getModulators.call(sources).beat;
+  const context = vm.createContext({
+    window: { audioManager },
+    performance,
+    PluginBase: class { registerProcessor() {} }
+  });
+  vm.runInContext(await assetText('plugins/analyzer/rhythm_analyzer.js'), context);
+  const analyzer = Object.assign(new context.window.RhythmAnalyzerPlugin(), {
+    canvas: { width: 100, height: 100 }, canvasCtx: { fillRect() {} }, audioNow: () => 7, drawGroove() {}
+  });
+  assert.equal(modulation(), 0.75 ** 2);
+  analyzer.drawGraph();
+  assert.equal(analyzer.midiSnapshot, presentation);
+  assert.equal(analyzer.midiClockSource, presentation.clockSource);
+  assert.equal(analyzer.midiClockAt(7).position, 20.125);
+  assert.equal(analyzer.displayedTempo(0, 7), 120);
+
+  presentation = { ...presentation, clockSource: {}, position: 10, playing: false };
+  analyzer.drawGraph();
+  assert.equal(analyzer.midiClockSource, presentation.clockSource);
+  assert.equal(analyzer.midiClockAt(8).position, 10);
+
+  presentation = null;
+  assert.equal(modulation(), 0.5 ** 2);
+  analyzer.drawGraph();
+  assert.equal(analyzer.midiSnapshot, null);
+});
+
+test('the Visualizer Rhythm Analyzer keeps audio telemetry and honors its host beat preference', async () => {
+  const { createAnalyzerDisplay } = await assetModule('js/visualizer/visualizer-analyzer-display.js');
+  const { createItem } = await assetModule('js/visualizer/visualizer-model.js');
+  const item = createItem('rhythm-analyzer', 'rhythm');
+  const renderContext = { save() {}, translate() {}, scale() {}, restore() {} };
+  const canvas = { width: 100, height: 100, getContext: () => renderContext };
+  let clock = { beat: { quarter: 8, bpm: 120 } };
+  const snapshots = [];
+  const audioFrames = [];
+  let deliverFrame;
+  const previous = globalThis.window;
+  try {
+    globalThis.window = { RhythmAnalyzerPlugin: class {
+      initializeDisplayState() {}
+      setParameters() {}
+      handleMidiSnapshot(snapshot, lead) { snapshots.push([snapshot, lead]); }
+      handleVisualizerTelemetry(frame) { audioFrames.push(frame); }
+      drawVisualizerRhythm() {}
+    } };
+    const frame = { frameType: 28 };
+    const display = createAnalyzerDisplay(item, canvas, {
+      audioManager: { getHostBeatPresentation: () => clock },
+      getFrame: () => frame,
+      getTelemetryLeadSeconds: () => 0.125,
+      subscribeItem: (_, callback) => { deliverFrame = callback; }
+    });
+    deliverFrame(frame);
+    display.draw(item, 0, canvas.width);
+    assert.deepEqual(snapshots.pop(), [clock, 0.125]);
+    assert.deepEqual(audioFrames, [frame]);
+
+    item.params.preferMidi = false;
+    display.draw(item, 0, canvas.width);
+    assert.deepEqual(snapshots.pop(), [null, 0]);
+    item.params.preferMidi = true;
+    clock = null;
+    display.draw(item, 0, canvas.width);
+    assert.deepEqual(snapshots.pop(), [null, 0]);
+  } finally {
+    if (previous === undefined) delete globalThis.window; else globalThis.window = previous;
+  }
 });
 
 test('bundled JSZip patch preserves cross-realm Uint8Array and ArrayBuffer bytes', async () => {

@@ -928,6 +928,28 @@ void testMessageRouter() {
   expect(MessageRouter::decode(R"({"type":"telemetry/discard"})", message, &error) &&
              message.action == UiAction::discardTelemetry,
          "telemetry discard routing");
+  expect(MessageRouter::decode(
+             R"({"type":"diagnostics/info","payload":{"startup":true,"midiTelemetry":true}})",
+             message, &error) && message.action == UiAction::diagnosticsInfo &&
+             !message.startupHandshake && !message.includeMidiTelemetry,
+         "diagnostics info cannot start the regular host-info handshake or request MIDI telemetry");
+  expect(MessageRouter::decode(
+             R"({"type":"diagnostics/export","payload":{"path":"ignored.txt","content":"Mixwright\n\u00e9"}})",
+             message, &error) && message.action == UiAction::exportDiagnostics &&
+             message.path.empty() && message.content == "Mixwright\n\xc3\xa9",
+         "diagnostics export keeps UTF-8 text and ignores a caller-supplied path");
+  const std::string exportPrefix = R"({"type":"diagnostics/export","payload":{"content":")";
+  constexpr std::size_t limit = 64u * 1024u;
+  expect(MessageRouter::decode(exportPrefix + std::string(limit, 'a') + R"("}})", message, &error) &&
+             message.content.size() == limit,
+         "diagnostics export accepts the size limit");
+  expect(!MessageRouter::decode(exportPrefix + std::string(limit + 1, 'a') + R"("}})", message, &error),
+         "diagnostics export rejects reports over the size limit");
+  expect(!MessageRouter::decode(exportPrefix + R"("}})", message, &error),
+         "diagnostics export rejects empty reports");
+  expect(!MessageRouter::decode(R"({"type":"diagnostics/export","payload":{"content":42}})",
+                                message, &error),
+         "diagnostics export rejects non-text content");
 }
 
 void testPresetStoreRouting() {
@@ -1357,9 +1379,15 @@ void testEngineAssetTransferAndReplay() {
   asset.footprintBytes = 4u * 1024u * 1024u;
 
   const auto planRevisionBeforeAsset = engine.pipelinePlanRevision();
-  expect(engine.setAsset(asset, &error), "IR reverb asset staging: " + error);
-  expect((engine.assetState(91, 0) & 0xffu) == ET_ASSET_STATE_PREPARING,
-         "IR reverb asset enters preparing state");
+  expect(engine.supportsPreparedAsset(91, 0) && !engine.supportsPreparedAsset(91, 1),
+         "IR reverb exposes its prepared slot");
+  auto update = engine.createAssetUpdate(asset, false, &error);
+  expect(update && engine.captureAssetUpdate(*update) && EngineHost::prepareAssetUpdate(*update) &&
+             engine.assetState(91, 0) == ET_ASSET_STATE_NONE && engine.applyAssetUpdate(*update),
+         "prepare the IR off the live instance, then exchange it: " + error);
+  engine.finishAssetUpdate(*update);
+  expect(engine.assetState(91, 0) == ET_ASSET_STATE_PREPARING,
+         "the exchanged IR reports its pending render transition");
   expect(engine.pipelineLatency() == 0u &&
              engine.pipelinePlanRevision() > planRevisionBeforeAsset,
          "asset commit requests compensation without publishing an unapplied plan");
@@ -1370,23 +1398,20 @@ void testEngineAssetTransferAndReplay() {
   std::array<float, kTestBlockFrames> left{};
   std::array<float, kTestBlockFrames> right{};
   float *channels[] = {left.data(), right.data()};
-  const auto prepareAsset = [](EngineHost &target, float *const *targetChannels,
-                               const char *context) {
-    std::uint32_t quantum = 0;
-    for (; quantum < 128u &&
-           (target.assetState(91, 0) & 0xffu) == ET_ASSET_STATE_PREPARING;
-         ++quantum) {
-      expect(target.tryProcessBlock(targetChannels, 2, kTestBlockFrames,
-                                    static_cast<double>(quantum) / 375.0, false),
-             context);
-    }
-    expect((target.assetState(91, 0) & 0xffu) == ET_ASSET_STATE_ACTIVE, context);
+  const auto finishIrTransition = [&] {
+    for (unsigned block = 0; block < 128 && engine.assetState(91, 0) == ET_ASSET_STATE_PREPARING; ++block)
+      expect(engine.tryProcessBlock(channels, 2, kTestBlockFrames, 0, false), "render the IR transition");
+    expect(engine.assetState(91, 0) == ET_ASSET_STATE_ACTIVE, "the exchanged IR becomes active");
   };
-  const auto stagedPlanRevision = engine.pipelinePlanRevision();
-  prepareAsset(engine, channels, "IR reverb asset becomes active");
-  expect(engine.pipelineLatency() == 128u &&
-             engine.pipelinePlanRevision() == stagedPlanRevision,
-         "asset readiness preserves the latency already published at commit");
+  finishIrTransition();
+  auto malformed = asset;
+  malformed.payload[0] = 0;
+  const auto activeRevision = engine.pipelinePlanRevision();
+  auto rejected = engine.createAssetUpdate(malformed, false, &error);
+  expect(rejected && engine.captureAssetUpdate(*rejected) && !EngineHost::prepareAssetUpdate(*rejected) &&
+             !engine.setAsset(malformed, &error) && engine.assetState(91, 0) == ET_ASSET_STATE_ACTIVE &&
+             engine.pipelineLatency() == 128u && engine.pipelinePlanRevision() == activeRevision,
+         "an invalid replacement preserves the resident IR and its applied latency");
   const auto activeAssetRefreshes = engine.processCounters().latencyRefreshes;
   for (std::uint32_t quantum = 0; quantum < 4u; ++quantum) {
     expect(engine.tryProcessBlock(channels, 2, kTestBlockFrames,
@@ -1406,9 +1431,9 @@ void testEngineAssetTransferAndReplay() {
          "contextual bypass keeps the original asset cached without addressing unity DSP");
   runtime.contextuallyBypassed = false;
   expect(engine.rebuild(pipeline, {runtime}, &error) &&
-             (engine.assetState(91, 0) & 0xffu) == ET_ASSET_STATE_PREPARING,
-         "re-admission stages the cached asset on the restored original runtime");
-  prepareAsset(engine, channels, "re-admitted IR reverb asset becomes active");
+             engine.assetState(91, 0) == ET_ASSET_STATE_PREPARING,
+         "re-admission reinstalls the last valid asset");
+  finishIrTransition();
 
   engine.reset();
   float wetPeak = 0.0f;
@@ -1421,16 +1446,27 @@ void testEngineAssetTransferAndReplay() {
     expect(engine.tryProcessBlock(channels, 2, kTestBlockFrames,
                                   static_cast<double>(quantum) / 375.0, false),
            "preserved IR reverb process");
+    if (quantum == 0u) {
+      auto duplicate = engine.createAssetUpdate(asset, false, &error);
+      expect(duplicate && engine.captureAssetUpdate(*duplicate) &&
+                 EngineHost::prepareAssetUpdate(*duplicate) && engine.applyAssetUpdate(*duplicate),
+             "acknowledge a duplicate live IR while the impulse is in flight");
+      engine.finishAssetUpdate(*duplicate);
+    }
     wetPeak = std::max(wetPeak, *std::max_element(left.begin(), left.end()));
   }
   expect(wetPeak > 0.9f, "identical IR reverb asset replay preserves wet output");
 
   expect(engine.rebuild(pipeline, {runtime}, &error), "IR reverb cached asset rebuild: " + error);
-  expect((engine.assetState(91, 0) & 0xffu) == ET_ASSET_STATE_PREPARING,
-         "cached IR reverb asset is replayed after a topology rebuild");
-  prepareAsset(engine, channels, "replayed IR reverb asset becomes active");
+  expect(engine.assetState(91, 0) == ET_ASSET_STATE_ACTIVE,
+         "an unchanged IR remains active across a topology rebuild");
   const auto activePlanRevision = engine.pipelinePlanRevision();
-  expect(engine.clearAsset(91, 0), "IR reverb asset clear");
+  RuntimeAsset clear;
+  clear.logicalId = 91;
+  auto cleared = engine.createAssetUpdate(clear, true, &error);
+  expect(cleared && engine.captureAssetUpdate(*cleared) && EngineHost::prepareAssetUpdate(*cleared) &&
+             engine.applyAssetUpdate(*cleared), "IR reverb prepared asset clear");
+  engine.finishAssetUpdate(*cleared);
   expect((engine.assetState(91, 0) & 0xffu) == ET_ASSET_STATE_NONE,
          "IR reverb asset clear resets native state");
   expect(engine.pipelineLatency() == 128u &&
@@ -1506,11 +1542,10 @@ void testMeasurementCorrectionAssets() {
     std::array<float, kTestBlockFrames> left{};
     std::array<float, kTestBlockFrames> right{};
     float *channels[] = {left.data(), right.data()};
-    for (std::uint32_t block = 0;
-         block < 128 && (engine.assetState(logicalId, 0) & 0xffu) == ET_ASSET_STATE_PREPARING;
-         ++block) {
+    for (unsigned block = 0; block < 128 &&
+         (engine.assetState(logicalId, 0) & 0xffu) == ET_ASSET_STATE_PREPARING; ++block) {
       expect(engine.tryProcessBlock(channels, 2, kTestBlockFrames, 0.0, false),
-             type + " prepares the asset during processing");
+             type + " renders the prepared bank transition");
     }
     expect((engine.assetState(logicalId, 0) & 0xffu) == ET_ASSET_STATE_ACTIVE &&
                engine.pipelineLatency() == test.latency,

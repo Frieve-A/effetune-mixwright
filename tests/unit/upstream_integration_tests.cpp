@@ -68,9 +68,13 @@ namespace {
 using namespace effetune::vst;
 void expect(bool value, const char *message) { if (!value) throw std::runtime_error(message); }
 
+template <typename Params> auto packedFixtureArray(const Params &params) {
+  return std::bit_cast<std::array<float, Params::kFloatCount>>(params);
+}
+
 template <typename Params> std::vector<float> packedFixture(const Params &params) {
-  const auto *values = reinterpret_cast<const float *>(&params);
-  return {values, values + Params::kFloatCount};
+  const auto values = packedFixtureArray(params);
+  return {values.begin(), values.end()};
 }
 
 effetune::generated::SFZNotePlayerPluginParams sfzDefaults() {
@@ -97,12 +101,12 @@ void testDeferredBassLatency() {
   std::fill_n(params.slopes, 16, 24.0f);
   params.lfeFrequency = 120;
   params.lfeSlope = 24;
-  const auto packed = [&] { return std::span<const float>(reinterpret_cast<const float *>(&params), 89); };
+  const auto packed = [&] { return packedFixtureArray(params); };
   RuntimePlugin runtime;
   runtime.logicalId = 7;
   runtime.type = "BassManagementPlugin";
   runtime.paramsHash = params.kHash;
-  runtime.packedParameters.assign(packed().begin(), packed().end());
+  runtime.packedParameters = packedFixture(params);
   PipelineState pipeline;
   pipeline.plugins = {PluginState{7, "BassManagement", true}};
   expect(engine->rebuild(pipeline, {runtime}, &error), "rebuild bass");
@@ -455,12 +459,12 @@ void testInstanceResetAndPreviewMeasurementGate() {
   params.tiltCorner = 250;
   std::fill_n(params.adjustFrequency, 5, 1000.0f);
   std::fill_n(params.adjustQ, 5, .7f);
-  const auto packed = [&] { return std::span<const float>(reinterpret_cast<const float *>(&params), Params::kFloatCount); };
+  const auto packed = [&] { return packedFixtureArray(params); };
   RuntimePlugin tonal;
   tonal.logicalId = 41;
   tonal.type = "TonalBalanceEQPlugin";
   tonal.paramsHash = Params::kHash;
-  tonal.packedParameters.assign(packed().begin(), packed().end());
+  tonal.packedParameters = packedFixture(params);
   RuntimePlugin meter;
   meter.logicalId = 42;
   meter.type = "AnalogMeterPlugin";
@@ -523,7 +527,8 @@ void testInstanceResetAndPreviewMeasurementGate() {
   image.logicalId = 41;
   image.paramsHash = Params::kHash;
   image.floatCount = Params::kFloatCount;
-  std::copy(packed().begin(), packed().end(), image.packed.begin());
+  const auto values = packed();
+  std::copy(values.begin(), values.end(), image.packed.begin());
   expect(commands->push(image), "queue image during preview");
   render(64, true);
   expect(hops == frozen && style == 1, "preview freezes measurement across queued, control and automation images");
@@ -694,8 +699,7 @@ void testSpectrumCapture() {
   equalizer.logicalId = 7;
   equalizer.type = "FiveBandPEQPlugin";
   equalizer.paramsHash = Params::kHash;
-  const auto *packed = reinterpret_cast<const float *>(&params);
-  equalizer.packedParameters.assign(packed, packed + Params::kFloatCount);
+  equalizer.packedParameters = packedFixture(params);
   pipeline.plugins = {PluginState{7, "5 Band PEQ", true}};
   expect(engine->rebuild(pipeline, {equalizer}, &error), "build real 5 Band PEQ");
   capture.stopCapture();
@@ -908,8 +912,7 @@ void testSfzAssetAdmissionAndReplay() {
   runtime.logicalId = 55;
   runtime.type = "SFZNotePlayerPlugin";
   runtime.paramsHash = params.kHash;
-  const auto *floats = reinterpret_cast<const float *>(&params);
-  runtime.packedParameters.assign(floats, floats + params.kFloatCount);
+  runtime.packedParameters = packedFixture(params);
   PipelineState pipeline;
   pipeline.plugins = {PluginState{55, "SFZ Note Player", true}};
   expect(engine->rebuild(pipeline, {runtime}, &error), "rebuild SFZ");

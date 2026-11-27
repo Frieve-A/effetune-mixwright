@@ -51,6 +51,9 @@ struct EffeTuneProcessor::ControlServiceTimer {
 
 namespace {
 
+constexpr auto kEffectAssetRestoreFailure =
+    "The effect asset could not be restored. Reload the file for the current sample rate.";
+
 void traceRestartComponent(IComponentHandler &handler, const int32 flags,
                             const std::uint32_t instance) {
   const auto tracing = trace::enabled();
@@ -2338,64 +2341,64 @@ void EffeTuneProcessor::appendCircuitFaults(choc::value::Value &result) {
   result.addMember("runtimeEvents", std::move(events));
 }
 
+const char *EffeTuneProcessor::processTransactionFailureMessage() const noexcept {
+  switch (lastProcessTransactionError_.load(std::memory_order_acquire)) {
+  case ProcessTransactionError::processingNotReady:
+    return "The DSP was not ready; dry audio was used. Reopen the project if this persists.";
+  case ProcessTransactionError::invalidBuffer:
+    return "The host supplied an unsupported audio buffer; dry audio was used. Check the "
+           "plug-in bus and block-size settings.";
+  case ProcessTransactionError::dryDelayUnavailable:
+  case ProcessTransactionError::upsampleRejected:
+  case ProcessTransactionError::downsampleRejected:
+    return "Audio conversion could not complete; dry audio was used. Reopen the project if "
+           "this persists.";
+  case ProcessTransactionError::engineHostRejected:
+  case ProcessTransactionError::none:
+    break;
+  }
+
+  switch (engine_.processFailureDiagnostic().error) {
+  case EngineHost::ProcessError::notPrepared:
+    return "The DSP was not ready; dry audio was used. Reopen the project if this persists.";
+  case EngineHost::ProcessError::commandRejected:
+  case EngineHost::ProcessError::parameterTargetUnavailable:
+  case EngineHost::ProcessError::parameterStageRejected:
+    return "A DSP update was rejected; dry audio was used. Retry the last edit.";
+  case EngineHost::ProcessError::invalidProcessChunk:
+  case EngineHost::ProcessError::engineProcessRejected:
+    return "The DSP could not process an audio block; dry audio was used. "
+           "Reduce system load or reopen the project if this continues.";
+  case EngineHost::ProcessError::sampleAssetUnavailable:
+    return "The instrument could not be restored. Reload the instrument.";
+  case EngineHost::ProcessError::effectAssetUnavailable:
+    return kEffectAssetRestoreFailure;
+  case EngineHost::ProcessError::midiEventsRejected:
+    return "Some MIDI input could not be processed.";
+  case EngineHost::ProcessError::none:
+    return "Audio processing was temporarily unavailable, so dry audio was used.";
+  }
+  return "Audio processing was temporarily unavailable, so dry audio was used.";
+}
+
 void EffeTuneProcessor::appendDeferredDiagnostics(choc::value::Value &result) {
   auto diagnostics = choc::value::createEmptyArray();
   const auto transactionSequence =
       processTransactionFailureSequence_.load(std::memory_order_acquire);
-  const auto transactionPending =
-      transactionSequence > drainedProcessTransactionFailureSequence_;
-  if (transactionPending) {
+  if (transactionSequence > drainedProcessTransactionFailureSequence_) {
     drainedProcessTransactionFailureSequence_ = transactionSequence;
     auto diagnostic = choc::value::createObject({});
     diagnostic.addMember("code", "audio-processing-failure");
-    const char *message =
-        "Audio processing was temporarily unavailable, so dry audio was used.";
-    const auto transactionError =
-        lastProcessTransactionError_.load(std::memory_order_acquire);
-    switch (transactionError) {
-    case ProcessTransactionError::processingNotReady:
-      message = "The DSP was not ready; dry audio was used. Reopen the project if this persists.";
-      break;
-    case ProcessTransactionError::invalidBuffer:
-      message = "The host supplied an unsupported audio buffer; dry audio was used. Check the "
-                "plug-in bus and block-size settings.";
-      break;
-    case ProcessTransactionError::dryDelayUnavailable:
-    case ProcessTransactionError::upsampleRejected:
-    case ProcessTransactionError::downsampleRejected:
-      message = "Audio conversion could not complete; dry audio was used. Reopen the project if "
-                "this persists.";
-      break;
-    case ProcessTransactionError::engineHostRejected:
-    case ProcessTransactionError::none:
-      const auto engineFailure = engine_.processFailureDiagnostic();
-      switch (engineFailure.error) {
-      case EngineHost::ProcessError::notPrepared:
-        message =
-            "The DSP was not ready; dry audio was used. Reopen the project if this persists.";
-        break;
-      case EngineHost::ProcessError::commandRejected:
-      case EngineHost::ProcessError::parameterTargetUnavailable:
-      case EngineHost::ProcessError::parameterStageRejected:
-        message = "A DSP update was rejected; dry audio was used. Retry the last edit.";
-        break;
-      case EngineHost::ProcessError::invalidProcessChunk:
-      case EngineHost::ProcessError::engineProcessRejected:
-        message = "The DSP could not process an audio block; dry audio was used. "
-                  "Reduce system load or reopen the project if this continues.";
-        break;
-      case EngineHost::ProcessError::sampleAssetUnavailable:
-        message = "The instrument could not be restored. Reload the instrument.";
-        break;
-      case EngineHost::ProcessError::midiEventsRejected:
-        message = "Some MIDI input could not be processed.";
-        break;
-      case EngineHost::ProcessError::none:
-        break;
-      }
-      break;
-    }
-    diagnostic.addMember("message", message);
+    diagnostic.addMember("message", processTransactionFailureMessage());
+    diagnostics.addArrayElement(std::move(diagnostic));
+  }
+  const auto engineFailure = engine_.processFailureDiagnostic();
+  if (engineFailure.error == EngineHost::ProcessError::effectAssetUnavailable &&
+      engineFailure.sequence > drainedEffectAssetFailureSequence_) {
+    drainedEffectAssetFailureSequence_ = engineFailure.sequence;
+    auto diagnostic = choc::value::createObject({});
+    diagnostic.addMember("code", "effect-asset-restore-failed");
+    diagnostic.addMember("message", kEffectAssetRestoreFailure);
     diagnostics.addArrayElement(std::move(diagnostic));
   }
   if (pipelinePlanRefreshWarningPending_.exchange(false, std::memory_order_acq_rel)) {
@@ -3008,7 +3011,8 @@ void EffeTuneProcessor::restoreDryFromScratch(AudioBusBuffers &output, const int
   output.silenceFlags = 0;
 }
 
-void EffeTuneProcessor::publishHostTransport(const ProcessContext *context, const int32 frames) noexcept {
+void EffeTuneProcessor::publishHostTransport(const ProcessContext *context, const int32 frames,
+                                             const bool midiClockAdvanced) noexcept {
   const auto processingEpoch = transportProcessingEpoch_.load();
   if ((processingEpoch & 1u) != 0) return;
   transportSequence_.fetch_add(1);
@@ -3040,9 +3044,10 @@ void EffeTuneProcessor::publishHostTransport(const ProcessContext *context, cons
   const auto invalid = std::numeric_limits<double>::quiet_NaN();
   transportTempo_.store(validTempo ? context->tempo : invalid);
   auto ppq = validPpq ? context->projectTimeMusic : invalid;
-  if (validPpq && validTempo && (context->state & ProcessContext::kPlaying) != 0 && frames > 0)
+  if (validPpq && validTempo && playing && midiClockAdvanced)
     ppq += static_cast<double>(frames) * context->tempo / (60.0 * context->sampleRate);
   transportPpq_.store(ppq);
+  transportMidiTimeSeconds_.store(midiPosition_.load(std::memory_order_relaxed));
   transportBarStart_.store(available && (context->state & ProcessContext::kBarPositionValid) != 0
                                ? context->barPositionMusic : invalid);
   const auto validSignature = available && (context->state & ProcessContext::kTimeSigValid) != 0 &&
@@ -3061,7 +3066,7 @@ void EffeTuneProcessor::appendHostTransport(choc::value::Value &result) const {
   std::int64_t samples = 0;
   std::uint64_t discontinuityRevision = 0;
   double sampleRate = 0.0;
-  double tempo = 0.0, ppq = 0.0, barStart = 0.0;
+  double tempo = 0.0, ppq = 0.0, midiTimeSeconds = 0.0, barStart = 0.0;
   int32 numerator = 0, denominator = 0;
   for (int attempt = 0; attempt < 3; ++attempt) {
     const auto sequence = transportSequence_.load();
@@ -3073,6 +3078,7 @@ void EffeTuneProcessor::appendHostTransport(choc::value::Value &result) const {
     const auto valid = transportAvailable_.load();
     tempo = transportTempo_.load();
     ppq = transportPpq_.load();
+    midiTimeSeconds = transportMidiTimeSeconds_.load();
     barStart = transportBarStart_.load();
     numerator = transportNumerator_.load();
     denominator = transportDenominator_.load();
@@ -3094,7 +3100,10 @@ void EffeTuneProcessor::appendHostTransport(choc::value::Value &result) const {
   transport.addMember("sampleRate", available ? sampleRate : 0.0);
   transport.addMember("playing", available && playing);
   if (available && std::isfinite(tempo)) transport.addMember("tempoBpm", tempo);
-  if (available && std::isfinite(ppq)) transport.addMember("ppqPosition", ppq);
+  if (available && std::isfinite(ppq)) {
+    transport.addMember("ppqPosition", ppq);
+    transport.addMember("midiTimeSeconds", midiTimeSeconds);
+  }
   if (available && std::isfinite(barStart)) transport.addMember("barStartPpq", barStart);
   if (available && numerator > 0 && denominator > 0) {
     transport.addMember("timeSignatureNumerator", numerator);
@@ -3163,7 +3172,6 @@ void EffeTuneProcessor::appendMidiTelemetry(choc::value::Value &result) {
 }
 
 tresult PLUGIN_API EffeTuneProcessor::process(ProcessData &data) {
-  publishHostTransport(data.processContext, data.numSamples);
   // Names this thread for every record emitted below it, including the ones the
   // helpers it calls emit. Two thread-local accesses; see
   // plugin/automation_trace.h.
@@ -3193,6 +3201,16 @@ tresult PLUGIN_API EffeTuneProcessor::process(ProcessData &data) {
     BlockEpochScope &operator=(const BlockEpochScope &) = delete;
     ~BlockEpochScope() noexcept { epoch.fetch_add(1, std::memory_order_seq_cst); }
   } const blockEpoch{processBlockEpoch_};
+  // Publish PPQ with the matching MIDI time after the callback has advanced
+  // that timeline, including early exits that leave it at the block start.
+  struct HostTransportScope {
+    EffeTuneProcessor &processor;
+    const ProcessData &data;
+    bool midiClockAdvanced = false;
+    ~HostTransportScope() noexcept {
+      processor.publishHostTransport(data.processContext, data.numSamples, midiClockAdvanced);
+    }
+  } hostTransport{*this, data};
   // Match the upstream AudioWorklet CPU meter: average this instance's whole
   // callback time over approximately one second of rendered audio. The scope
   // owns every return path, performs no allocation or locking, and publishes a
@@ -3231,8 +3249,8 @@ tresult PLUGIN_API EffeTuneProcessor::process(ProcessData &data) {
   // touch before it ever reaches the processing gate. Nothing below is safe to
   // run against that, and nothing is lost either: the scheduler and the output
   // transition are being reset, so this block has no timeline to carry.
-  const auto clearInstrumentOutput = [&]() noexcept {
-    if (instrument_ && data.symbolicSampleSize == kSample32 && data.numSamples > 0 &&
+  const auto clearOutput = [&]() noexcept {
+    if (data.symbolicSampleSize == kSample32 && data.numSamples > 0 &&
         data.numOutputs > 0 && data.outputs != nullptr &&
         data.outputs[0].numChannels <= static_cast<int32>(EngineHost::kMaxChannels) &&
         hasChannelPointers(data.outputs[0])) {
@@ -3244,13 +3262,7 @@ tresult PLUGIN_API EffeTuneProcessor::process(ProcessData &data) {
     }
   };
   if (controlOwnsAudioTimeline_.load(std::memory_order_seq_cst)) {
-    clearInstrumentOutput();
-    if (!instrument_ && data.symbolicSampleSize == kSample32 && data.numSamples > 0 &&
-        data.numInputs > 0 && data.numOutputs > 0 && data.inputs != nullptr &&
-        data.outputs != nullptr && hasChannelPointers(data.inputs[0]) &&
-        hasChannelPointers(data.outputs[0])) {
-      copyDry(data.inputs[0], data.outputs[0], data.numSamples);
-    }
+    clearOutput();
     return kResultOk;
   }
   // Sequentially consistent on both sides: the control thread stores the claim
@@ -3476,6 +3488,7 @@ tresult PLUGIN_API EffeTuneProcessor::process(ProcessData &data) {
   if (midiCount != firstControl || !std::is_sorted(midiEvents_.begin(), midiEnd, midiEventOrder))
     std::sort(midiEvents_.begin(), midiEnd, midiEventOrder);
   publishMidiTelemetry({midiEvents_.data(), midiCount}, data, rebase, midiDropped);
+  hostTransport.midiClockAdvanced = true;
   // The counter answers exactly one question: is the audio callback still
   // rendering, and therefore still staging the parameter images itself? The
   // flushOnly return above is what makes that answer right -- it leaves before
@@ -3495,7 +3508,9 @@ tresult PLUGIN_API EffeTuneProcessor::process(ProcessData &data) {
   auto &output = data.outputs[0];
   // The common DSP pipeline needs matching input and output channels. A synth
   // starts with zero PCM in the host's output buffers, then stages it as usual.
-  clearInstrumentOutput();
+  if (instrument_) {
+    clearOutput();
+  }
   const auto &input = instrument_ ? output : data.inputs[0];
   const auto maxHostFrames = maxHostFrames_.load(std::memory_order_acquire);
   const auto configuredChannels = configuredChannels_.load(std::memory_order_acquire);
@@ -3556,9 +3571,13 @@ tresult PLUGIN_API EffeTuneProcessor::process(ProcessData &data) {
   const auto claimedBeforeGate =
       controlEngineClaims_.load(std::memory_order_seq_cst) != 0u;
   if (!processingReady_.load(std::memory_order_seq_cst)) {
-    finishDry();
-    if (!claimedBeforeGate &&
-        controlEngineClaims_.load(std::memory_order_seq_cst) == 0u) {
+    if (claimedBeforeGate ||
+        controlEngineClaims_.load(std::memory_order_seq_cst) != 0u) {
+      clearOutput();
+      // Resume directly with processed audio after the muted block.
+      outputTransition_.reset();
+    } else {
+      finishDry();
       recordProcessTransactionFailure(ProcessTransactionError::processingNotReady);
     }
     completeAutomationBlock(false);
@@ -3938,9 +3957,9 @@ void EffeTuneProcessor::serviceAssetUpdateBoundary() noexcept {
   }
 }
 
-bool EffeTuneProcessor::replaceSfzAsset(RuntimeAsset asset, const bool clear,
-                                        const std::uint64_t stateEpoch,
-                                        const std::uint64_t requestRevision, std::string &error) {
+bool EffeTuneProcessor::replacePreparedAsset(RuntimeAsset asset, const bool clear,
+                                             const std::uint64_t stateEpoch,
+                                             const std::uint64_t requestRevision, std::string &error) {
   // Caller holds the control resource mutex, keeping topology and the replay
   // cache stable throughout. Audio never acquires it and keeps the old bank.
   const auto paged = !clear && asset.streamGeneration != 0;
@@ -3988,7 +4007,10 @@ bool EffeTuneProcessor::replaceSfzAsset(RuntimeAsset asset, const bool clear,
   engine_.finishAssetUpdate(*update);
   assetUpdateState_.store(AssetUpdateState::idle, std::memory_order_release);
   pendingAssetUpdate_ = nullptr;
-  if (!succeeded) error = "The instrument could not be loaded. Select another instrument file.";
+  if (!succeeded) {
+    error = clear ? "The effect asset could not be cleared. Try again."
+                  : "The effect asset could not be loaded. Select a compatible file and try again.";
+  }
   return succeeded;
 }
 
@@ -4811,7 +4833,8 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
            !bulkRequestCrossedGenerationLocked();
   };
 
-  if (message.action == UiAction::hostInfo) {
+  if (message.action == UiAction::hostInfo || message.action == UiAction::diagnosticsInfo) {
+    const auto diagnosticsOnly = message.action == UiAction::diagnosticsInfo;
     // A page announcing its own startup is the boundary a state restore cannot
     // draw for itself. setState() ends every open touch and then asks the
     // editor to reload, but the reload is a request the old context outlives:
@@ -4842,7 +4865,7 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
         replacementPageAuthorized_ = false;
       }
     }
-    serviceLatencyUpdates();
+    if (!diagnosticsOnly) serviceLatencyUpdates();
     const auto context = readHostContext();
     OversamplingSettings oversampling;
     {
@@ -4852,16 +4875,9 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
     auto result = choc::value::createObject({});
     result.addMember("ok", true);
     result.addMember("sampleRate", context.sampleRate);
-    appendHostTransport(result);
-    if (message.includeMidiTelemetry) {
-      appendMidiTelemetry(result);
-      appendSoundFontControlResults(result);
-    }
     result.addMember("engineSampleRate", context.engineSampleRate);
-    result.addMember("maxEngineFrames",
-                     static_cast<std::int64_t>(maxHostFrames_.load(std::memory_order_acquire)) *
-                         context.oversamplingFactor);
-    result.addMember("nativeSpectrumTap", engine_.spectrumCapture().nativeAnalysisSupported());
+    const auto maxHostFrames = static_cast<std::int64_t>(maxHostFrames_.load(std::memory_order_acquire));
+    result.addMember("maxEngineFrames", maxHostFrames * context.oversamplingFactor);
     result.addMember("channels", static_cast<std::int64_t>(context.channels));
     result.addMember("oversamplingFactor",
                      static_cast<std::int64_t>(context.oversamplingFactor));
@@ -4887,12 +4903,28 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
             100.0);
     result.addMember("masterBypass", bypass_.load(std::memory_order_acquire));
     result.addMember("dspReady", processingReady_.load(std::memory_order_seq_cst));
+    result.addMember("version", std::string(EFFETUNE_PLUGIN_VERSION_STR));
+    if (diagnosticsOnly) {
+      result.addMember("maxHostFrames", maxHostFrames);
+      const auto failures = processTransactionFailureSequence_.load(std::memory_order_acquire);
+      result.addMember("processingFailureCount", static_cast<std::int64_t>(failures));
+      if (failures != 0) result.addMember("lastProcessingFailure", processTransactionFailureMessage());
+      if (engine_.processFailureDiagnostic().error == EngineHost::ProcessError::effectAssetUnavailable)
+        result.addMember("lastAssetRestoreFailure", kEffectAssetRestoreFailure);
+      return choc::json::toString(result);
+    }
+
+    result.addMember("nativeSpectrumTap", engine_.spectrumCapture().nativeAnalysisSupported());
+    appendHostTransport(result);
+    if (message.includeMidiTelemetry) {
+      appendMidiTelemetry(result);
+      appendSoundFontControlResults(result);
+    }
     result.addMember(
         "stateReplacementPending",
         stateReplacementPending_.load(std::memory_order_acquire));
     result.addMember("contextGeneration",
                      static_cast<std::int64_t>(context.generation));
-    result.addMember("version", std::string(EFFETUNE_PLUGIN_VERSION_STR));
     appendCircuitFaults(result);
     appendExecutionStates(result);
     appendAutomationDeltas(result);
@@ -5236,7 +5268,7 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
     {
       std::scoped_lock resources(processingResourcesMutex_);
       if (engine_.supportsPreparedAsset(asset.logicalId, asset.slot)) {
-        if (!replaceSfzAsset(std::move(asset), false, requestStateEpoch, requestRevision, error))
+        if (!replacePreparedAsset(std::move(asset), false, requestStateEpoch, requestRevision, error))
           return bridgeResult(false, error);
       } else {
         const EngineMutationWindow engineWindow{*this};
@@ -5260,7 +5292,7 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
     }
     std::scoped_lock resources(processingResourcesMutex_);
     if (engine_.supportsPreparedAsset(message.asset.logicalId, message.asset.slot)) {
-      const auto cleared = replaceSfzAsset(std::move(message.asset), true, requestStateEpoch, requestRevision, error);
+      const auto cleared = replacePreparedAsset(std::move(message.asset), true, requestStateEpoch, requestRevision, error);
       return bridgeResult(cleared, error);
     }
     const EngineMutationWindow engineWindow{*this};
@@ -5394,6 +5426,24 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
     }
     result.addMember("filePaths", std::move(paths));
     return choc::json::toString(result);
+  }
+
+  if (message.action == UiAction::exportDiagnostics) {
+    const auto selected = chooseDiagnosticsToSave(&error);
+    if (requestPageGeneration != uiPageGeneration_.load(std::memory_order_acquire) ||
+        (!selected && error.empty())) {
+      return R"({"ok":true,"cancelled":true})";
+    }
+    if (!selected) return bridgeResult(false, error);
+
+    bridge::BackupExport report;
+    if (!report.begin(*selected, message.content.size()) ||
+        !report.append(0, choc::base64::encodeToString(message.content.data(),
+                                                      message.content.size())) ||
+        !report.commit()) {
+      return bridgeResult(false, "Unable to save the diagnostics report. Choose another location and try again.");
+    }
+    return bridgeResult(true);
   }
 
   if (message.action == UiAction::beginBackupExport) {

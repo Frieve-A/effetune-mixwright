@@ -20,6 +20,7 @@ static_assert(AudioCommand::kMaxPackedFloats * sizeof(float) <=
 
 constexpr std::size_t kMaximumExternalUrlBytes = 4096;
 constexpr std::size_t kMaximumAssetChunkBase64Bytes = 256u * 1024u;
+constexpr std::size_t kMaximumDiagnosticsBytes = 64u * 1024u;
 constexpr std::int64_t kMaximumSafeInteger = 9007199254740991ll;
 
 [[nodiscard]] bool isAllowedExternalUrl(const std::string_view url) {
@@ -560,6 +561,8 @@ bool MessageRouter::decode(const std::string_view json, RoutedUiMessage &message
       decoded.action = UiAction::hostInfo;
       decoded.startupHandshake = payload["startup"].getWithDefault<bool>(false);
       decoded.includeMidiTelemetry = payload["midiTelemetry"].getWithDefault<bool>(false);
+    } else if (type == "diagnostics/info") {
+      decoded.action = UiAction::diagnosticsInfo;
     } else if (type == "audio/frequencyPreview") {
       decoded.action = UiAction::frequencyPreview;
       decoded.previewSound = payload["sound"].getWithDefault<std::string>("") == "bandpassNoise"
@@ -789,6 +792,15 @@ bool MessageRouter::decode(const std::string_view json, RoutedUiMessage &message
         return false;
       }
       decoded.content = choc::json::toString(payload["config"]);
+    } else if (type == "diagnostics/export") {
+      const auto value = payload["content"];
+      const auto content = value.isString() ? value.getString() : std::string_view{};
+      if (content.empty() || content.size() > kMaximumDiagnosticsBytes) {
+        setError(error, "The diagnostics report must contain text and be at most 64 KB.");
+        return false;
+      }
+      decoded.action = UiAction::exportDiagnostics;
+      decoded.content = content;
     } else if (type == "backup/exportBegin") {
       decoded.action = UiAction::beginBackupExport;
       decoded.defaultName = payload["defaultName"].getWithDefault<std::string>("effetune-backup.zip");

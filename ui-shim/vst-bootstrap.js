@@ -413,6 +413,36 @@
     noticesButton.addEventListener('click', () => void showThirdPartyNotices());
     buttons.insertBefore(noticesButton, closeButton);
   };
+
+  const showDiagnostics = async () => {
+    const { openDiagnosticDialog } = await import('./js/diagnostics/diagnostic-dialog.js');
+    await openDiagnosticDialog({
+      translate: translatedText,
+      collect: async () => {
+        const info = await window.__effetuneHostCall('diagnostics/info');
+        const lines = [
+          `Mixwright ${info.version}`,
+          `Host: ${info.sampleRate} Hz, ${info.channels} channels, max ${info.maxHostFrames} frames per block`,
+          `DSP: ${info.engineSampleRate} Hz, max ${info.maxEngineFrames} frames per block`,
+          `Upsampling: ${info.oversamplingFactor}×, ${info.oversamplingPhase}, ${info.oversamplingQuality}`,
+          `Latency: ${info.processingLatencySamples} processing / ${info.latencySamples} reported samples`,
+          `Latency compensation current: ${info.latencyCompensated ? 'yes' : 'no'}`,
+          `DSP ready: ${info.dspReady ? 'yes' : 'no'}`,
+          `Master bypass: ${info.masterBypass ? 'on' : 'off'}`,
+          `Average pipeline CPU: ${info.pipelineCpuAverage}%`,
+          `Processing failure episodes: ${info.processingFailureCount}`
+        ];
+        if (info.lastProcessingFailure) lines.push(`Last processing failure: ${info.lastProcessingFailure}`);
+        if (info.lastAssetRestoreFailure) lines.push(`Last asset restore failure: ${info.lastAssetRestoreFailure}`);
+        const summary = lines.join('\n');
+        return { summary, text: `EffeTune Mixwright Diagnostic Information\n${new Date().toISOString()}\n\n${summary}\n` };
+      },
+      save: async file => {
+        const result = await window.__effetuneHostCall('diagnostics/export', { content: file.text });
+        return result.cancelled ? null : 'saved';
+      }
+    });
+  };
   window.electronAPI = {
     sfzLibraryV1,
     platform: navigator.platform.toLowerCase().includes('mac') ? 'darwin' : 'win32',
@@ -745,6 +775,21 @@
 
     const settingsMenu = document.getElementById('settingsMenu');
     const settingsMenuButton = document.getElementById('settingsMenuButton');
+    const diagnosticsButton = document.getElementById('diagnosticsSettingsButton');
+    if (settingsMenu && diagnosticsButton) {
+      const updateDiagnosticsLabel = () => {
+        diagnosticsButton.textContent = `${translatedText('diagnostics.title', 'Diagnostic Information')}…`;
+      };
+      updateDiagnosticsLabel();
+      settingsMenuButton?.addEventListener('click', updateDiagnosticsLabel);
+      diagnosticsButton.addEventListener('click', () => {
+        settingsMenu.classList.remove('show');
+        void showDiagnostics().catch(error => {
+          console.error('Unable to open Diagnostic Information:', error);
+          window.uiManager?.setError?.('The diagnostic information could not be opened.', true);
+        });
+      });
+    }
     if (settingsMenu && !document.getElementById('helpSettingsButton')) {
       const helpButton = document.createElement('button');
       helpButton.type = 'button';

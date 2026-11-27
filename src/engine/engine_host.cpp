@@ -41,6 +41,8 @@ struct EngineHost::PreparedAssetUpdate::Storage {
   std::uint32_t maxFrames = 0;
   std::uint32_t footprintLimit = 0;
   bool soundFont = false;
+  bool samplePlayer = false;
+  bool reuseResident = false;
   bool clear = false;
   bool applied = false;
   std::uint64_t requestRevision = 0;
@@ -212,6 +214,10 @@ void addDroppedFrames(std::atomic<std::uint32_t> &destination,
   }
 }
 
+[[nodiscard]] std::uint64_t assetKey(const std::uint32_t logicalId, const std::uint32_t slot) noexcept {
+  return (static_cast<std::uint64_t>(logicalId) << 32u) | slot;
+}
+
 [[nodiscard]] bool sameAsset(const RuntimeAsset &left, const RuntimeAsset &right) noexcept {
   return left.streamGeneration == 0 && right.streamGeneration == 0 &&
          left.logicalId == right.logicalId && left.slot == right.slot &&
@@ -238,6 +244,24 @@ void addDroppedFrames(std::atomic<std::uint32_t> &destination,
   return {asset.channels, asset.frames, asset.topology, asset.headBlock, asset.rateDivider,
           asset.pathCount, asset.inputCount, asset.processingChannels, asset.footprintBytes,
           static_cast<std::uint32_t>(asset.payload.size())};
+}
+
+[[nodiscard]] bool prepareGenericAsset(const Engine::InstanceAssetSnapshot &snapshot,
+                                       Engine::InstanceAssetUpdate &update,
+                                       const RuntimeAsset &asset) noexcept {
+  const auto info = assetInfo(asset);
+  return Engine::prepareInstanceAssetUpdate(snapshot, info, asset.payload.data(), info.byteSize,
+                                            asset.formatTag, update) == ET_OK &&
+         !update.hasPreparationError();
+}
+
+[[nodiscard]] bool assetPreparationPending(const std::uint32_t state) noexcept {
+  const auto phase = state & 0xffu;
+  return phase == ET_ASSET_STATE_STAGED || phase == ET_ASSET_STATE_PREPARING;
+}
+
+[[nodiscard]] bool hasResidentAsset(const std::uint32_t state) noexcept {
+  return assetPreparationPending(state) || (state & 0xffu) == ET_ASSET_STATE_ACTIVE;
 }
 
 [[nodiscard]] std::uint64_t retainedPageBytes(const RuntimeAsset &asset) noexcept {
@@ -482,7 +506,18 @@ void EngineHost::reset() {
   }
 }
 
-void EngineHost::clearInstancesUnlocked(const std::span<const std::uint32_t> retain) noexcept {
+struct EngineHost::RetiredInstances {
+  Engine &engine;
+  std::array<et_instance, kMaxPluginInstances> handles{};
+  std::size_t count = 0;
+
+  ~RetiredInstances() {
+    for (std::size_t index = 0; index < count; ++index) engine.destroyInstance(handles[index]);
+  }
+};
+
+void EngineHost::clearInstancesUnlocked(const std::span<const std::uint32_t> retain,
+                                        RetiredInstances *retired) noexcept {
   // Rebuild owns the engine exclusively; polling holds engineMutex_ as well.
   // Neither raw frames nor queued deliveries may outlive their source instances.
   std::uint32_t dropped = 0;
@@ -505,13 +540,15 @@ void EngineHost::clearInstancesUnlocked(const std::span<const std::uint32_t> ret
       ++instance;
       continue;
     }
-    engine_->destroyInstance(instance->second.instance);
+    if (retired != nullptr) retired->handles[retired->count++] = instance->second.instance;
+    else engine_->destroyInstance(instance->second.instance);
     instance = instances_.erase(instance);
   }
   // Without an instance there is no kernel to hold a preparation state, so the
   // projection has to say so until the assets are staged again.
   for (auto &[key, asset] : assets_) {
     (void)key;
+    asset.hasPreparer = false;
     asset.state.store(static_cast<std::uint32_t>(ET_ASSET_STATE_NONE),
                       std::memory_order_release);
   }
@@ -557,39 +594,54 @@ bool EngineHost::rebuild(const PipelineState &pipeline,
     }
   }
 
-  std::array<std::uint32_t, kMaxPluginInstances> sampleChannels{};
+  std::array<std::uint32_t, kMaxPluginInstances> renderChannels{};
   std::array<std::uint32_t, kMaxPluginInstances> retained{};
   std::size_t retainedCount = 0;
+  std::size_t newInstanceCount = 0;
+  bool replacesInstance = false;
   try {
     for (std::size_t index = 0; index < runtimePlugins.size(); ++index) {
       const auto &runtime = runtimePlugins[index];
-      if (runtime.logicalId == 0 || runtime.contextuallyBypassed ||
-          (runtime.type != "SFZNotePlayerPlugin" && runtime.type != "SoundFontPlayerPlugin"))
-        continue;
+      const auto kernel = kernels_.find(runtime.type);
+      if (runtime.logicalId == 0 || kernel == kernels_.end()) continue;
       const auto plugin = std::find_if(pipeline.plugins.begin(), pipeline.plugins.end(),
           [&](const PluginState &candidate) { return candidate.id == runtime.logicalId; });
       const auto spec = plugin == pipeline.plugins.end() ? std::int8_t{-1}
                                                          : encodeChannelSpec(plugin->channel);
       const auto width = samplePlayerProcessingChannels(spec, channels_);
-      sampleChannels[index] = width;
+      renderChannels[index] = width;
       const auto current = instances_.find(runtime.logicalId);
-      const auto kernel = kernels_.find(runtime.type);
-      if (current != instances_.end() && kernel != kernels_.end() &&
-          !current->second.contextuallyBypassed && current->second.kernelIndex == kernel->second.index &&
-          current->second.paramsHash == runtime.paramsHash &&
-          current->second.samplePlayerChannels == width) {
+      if (current == instances_.end()) {
+        ++newInstanceCount;
+        continue;
+      }
+      const auto &entry = current->second;
+      const auto tap = runtime.tapId == 0 ? runtime.logicalId : runtime.tapId;
+      // A latched circuit is explicitly recovered by recreating its kernel.
+      const bool faultLatched = entry.circuitFault &&
+          ((entry.circuitFault->state.load(std::memory_order_relaxed) >> 32u) & 1u) != 0;
+      if (entry.contextuallyBypassed == runtime.contextuallyBypassed &&
+          entry.kernelIndex == kernel->second.index && entry.paramsHash == runtime.paramsHash &&
+          entry.tap == tap && entry.renderChannels == width && !faultLatched &&
+          (entry.samplePlayerChannels != 0 || (entry.imageValid &&
+           entry.packedImage == runtime.packedParameters && entry.byteImage == runtime.parameterBytes))) {
         retained[retainedCount++] = runtime.logicalId;
+      } else {
+        replacesInstance = true;
       }
     }
   } catch (const std::exception &exception) {
     setError(error, exception.what());
     return false;
   }
-  // Engine::prepare always clears the instances when the rate, capacity or
-  // output layout changes. Ordinary topology edits can keep compatible banks
-  // and their live voices without copying PCM while the audio gate is closed.
-  clearInstancesUnlocked(std::span(retained).first(retainedCount));
+  // Destroying a routed upstream instance invalidates the whole descriptor.
+  // Keep removed handles until the new routing has taken its delay history.
+  const bool routingSurvives = activeDescriptorByteCount_ != 0 && retainedCount != 0 &&
+      !replacesInstance && instances_.size() + newInstanceCount <= Engine::kMaxInstances;
+  RetiredInstances retired{*engine_};
+  clearInstancesUnlocked(std::span(retained).first(retainedCount), routingSurvives ? &retired : nullptr);
   bool sampleReplayFailed = false;
+  bool effectReplayFailed = false;
   for (std::size_t index = 0; index < runtimePlugins.size(); ++index) {
     const auto &runtime = runtimePlugins[index];
     if (runtime.logicalId == 0 || runtime.type.empty()) {
@@ -636,8 +688,11 @@ bool EngineHost::rebuild(const PipelineState &pipeline,
     const auto instanceParamsHash = runtime.contextuallyBypassed
                                         ? instanceKernel->second.paramsHash
                                         : runtime.paramsHash;
-    InstanceEntry newEntry{instance, runtime.paramsHash, kernel->second.index,
-                        runtime.contextuallyBypassed, {}, nullptr};
+    InstanceEntry newEntry;
+    newEntry.instance = instance;
+    newEntry.paramsHash = runtime.paramsHash;
+    newEntry.kernelIndex = kernel->second.index;
+    newEntry.contextuallyBypassed = runtime.contextuallyBypassed;
     auto &instanceEntry = keepInstance ? existing->second : newEntry;
     if (runtime.type == "NoteSpectrogramPlugin") {
       instanceEntry.analysisRole = AnalysisRole::producer;
@@ -650,13 +705,19 @@ bool EngineHost::rebuild(const PipelineState &pipeline,
       instanceEntry.analysisRole = AnalysisRole::display;
     }
     try {
+      if (!keepInstance) {
+        instanceEntry.renderChannels = renderChannels[index];
+        instanceEntry.tap = runtime.tapId == 0 ? runtime.logicalId : runtime.tapId;
+        instanceEntry.packedImage = runtime.packedParameters;
+        instanceEntry.byteImage = runtime.parameterBytes;
+      }
       instanceEntry.soundFont = runtime.type == "SoundFontPlayerPlugin";
       hasSoundFont_ = hasSoundFont_ || (instanceEntry.soundFont && !runtime.contextuallyBypassed);
       if (instanceEntry.soundFont || instanceEntry.analysisRole == AnalysisRole::consumer) {
         instanceEntry.assetBudget = kSfzAssetBudgetBytes;
-        instanceEntry.samplePlayerChannels = sampleChannels[index];
+        instanceEntry.samplePlayerChannels = runtime.contextuallyBypassed ? 0 : renderChannels[index];
       }
-      if (!runtime.contextuallyBypassed &&
+      if (!keepInstance && !runtime.contextuallyBypassed &&
           (runtime.type == "TubeSimulatorPlugin" || runtime.type == "AdaptivePredictionEffectPlugin")) {
         instanceEntry.circuitFault = std::make_unique<CircuitFaultProjection>();
         instanceEntry.circuitFault->instanceEpoch = ++nextCircuitFaultEpoch_;
@@ -672,13 +733,14 @@ bool EngineHost::rebuild(const PipelineState &pipeline,
       setError(error, "Unable to prepare DSP measurement parameters");
       return false;
     }
-    if (!stageFloatsUnlocked(instanceEntry, packed, instanceParamsHash)) {
+    const bool stageParams = !keepInstance || instanceEntry.samplePlayerChannels != 0;
+    if (stageParams && !stageFloatsUnlocked(instanceEntry, packed, instanceParamsHash)) {
       engine_->destroyInstance(instance);
       clearInstancesUnlocked();
       setError(error, "Unable to initialize DSP parameters for " + runtime.type);
       return false;
     }
-    if (!runtime.contextuallyBypassed && !runtime.parameterBytes.empty() &&
+    if (stageParams && !runtime.contextuallyBypassed && !runtime.parameterBytes.empty() &&
         engine_->setInstanceParamBytes(instance, runtime.parameterBytes.data(),
                                        static_cast<std::uint32_t>(runtime.parameterBytes.size()),
                                        runtime.paramsHash, 0) != ET_OK) {
@@ -687,8 +749,8 @@ bool EngineHost::rebuild(const PipelineState &pipeline,
       setError(error, "Unable to initialize DSP parameter bytes for " + runtime.type);
       return false;
     }
-    const auto tap = runtime.tapId == 0 ? runtime.logicalId : runtime.tapId;
-    if (!runtime.contextuallyBypassed && engine_->setInstanceTap(instance, tap) != ET_OK) {
+    const auto tap = instanceEntry.tap;
+    if (!keepInstance && !runtime.contextuallyBypassed && engine_->setInstanceTap(instance, tap) != ET_OK) {
       engine_->destroyInstance(instance);
       clearInstancesUnlocked();
       setError(error, "Unable to set DSP telemetry tap for " + runtime.type);
@@ -709,10 +771,16 @@ bool EngineHost::rebuild(const PipelineState &pipeline,
         entry.soundFontMixer = projection->second.get();
         soundFontMixerTaps_.emplace(tap, &entry);
       }
-      if (runtime.type == "SFZNotePlayerPlugin" || runtime.type == "SoundFontPlayerPlugin") {
-        auto &cached = assets_[(static_cast<std::uint64_t>(runtime.logicalId) << 32u)];
+      // Discover the preparer on the exclusive owner. The capability and the
+      // preallocated cache entry can then be used while rendering continues.
+      for (std::uint32_t slot = 0; et_kernel_asset_capacity(kernel->second.index, slot) != 0; ++slot) {
+        auto &cached = assets_[assetKey(runtime.logicalId, slot)];
         cached.asset.logicalId = runtime.logicalId;
-        cached.budget = kSfzAssetBudgetBytes;
+        cached.asset.slot = slot;
+        cached.budget = instances_.at(runtime.logicalId).assetBudget;
+        Engine::InstanceAssetSnapshot snapshot;
+        cached.hasPreparer = !runtime.contextuallyBypassed &&
+            engine_->captureInstanceAssetSnapshot(instance, slot, snapshot, 0.0) == ET_OK;
         cached.requestRevision.fetch_add(1, std::memory_order_acq_rel);
       }
     } catch (const std::bad_alloc &) {
@@ -721,17 +789,21 @@ bool EngineHost::rebuild(const PipelineState &pipeline,
       setError(error, "Unable to track the DSP instance");
       return false;
     }
-    if (!keepInstance) {
-      for (auto &[key, entry] : assets_) {
-        if (entry.asset.logicalId != runtime.logicalId || entry.asset.payload.empty()) continue;
-        if (!stageAssetUnlocked(entry.asset) &&
-            entry.budget == kSfzAssetBudgetBytes &&
-            static_cast<std::uint32_t>(key) == 0u) {
-          const auto current = instances_.find(runtime.logicalId);
-          if (current->second.samplePlayerChannels != 0u) {
-            current->second.sampleAssetUnavailable = true;
-            sampleReplayFailed = true;
-          }
+    for (auto &[key, entry] : assets_) {
+      if ((keepInstance && !entry.replayFailed) || entry.asset.logicalId != runtime.logicalId ||
+          entry.asset.payload.empty()) continue;
+      // A/B can reuse a logical ID for an effect without this asset slot.
+      if (et_kernel_asset_capacity(kernel->second.index, entry.asset.slot) == 0) {
+        entry.replayFailed = false;
+        continue;
+      }
+      entry.replayFailed = !stageAssetUnlocked(entry.asset);
+      if (entry.replayFailed) {
+        if (entry.budget == kSfzAssetBudgetBytes && static_cast<std::uint32_t>(key) == 0u) {
+          instances_.at(runtime.logicalId).sampleAssetUnavailable = true;
+          sampleReplayFailed = true;
+        } else {
+          effectReplayFailed = true;
         }
       }
     }
@@ -747,15 +819,10 @@ bool EngineHost::rebuild(const PipelineState &pipeline,
     const auto descriptor = encodePipelineDescriptor(
         routedPipeline,
         [this](const std::uint32_t logicalId) { return resolveInstance(logicalId); });
-    const auto status =
-        engine_->configurePipeline(descriptor.data(), static_cast<std::uint32_t>(descriptor.size()));
-    if (status != ET_OK) {
+    if (!publishDescriptorUnlocked(descriptor, routingSurvives, error)) {
       clearInstancesUnlocked();
-      setError(error, "et_pipeline_configure failed with status " + std::to_string(status));
       return false;
     }
-    storeActiveDescriptorUnlocked(descriptor.data(),
-                                  static_cast<std::uint32_t>(descriptor.size()));
   } catch (const std::exception &exception) {
     clearInstancesUnlocked();
     setError(error, exception.what());
@@ -766,6 +833,7 @@ bool EngineHost::rebuild(const PipelineState &pipeline,
   (void)refreshLatencyUnlocked();
   (void)refreshAssetStatesUnlocked();
   if (sampleReplayFailed) recordProcessFailure(ProcessError::sampleAssetUnavailable);
+  if (effectReplayFailed) recordProcessFailure(ProcessError::effectAssetUnavailable);
   return combined_ != nullptr;
 }
 
@@ -781,6 +849,29 @@ bool EngineHost::descriptorPreservesSamplePlayerWidths(const std::uint8_t *descr
             samplePlayerProcessingChannels(static_cast<std::int8_t>(node[7]), channels_))
       return false;
   }
+  return true;
+}
+
+bool EngineHost::publishDescriptorUnlocked(const std::span<const std::uint8_t> descriptor,
+                                          const bool preserveRouting, std::string *error) {
+  const auto bytes = static_cast<std::uint32_t>(descriptor.size());
+  et_status status;
+  if (preserveRouting) {
+    // The descriptor-edit window owns the engine between blocks. Publication
+    // transfers compatible delay lines, including samples already in flight.
+    Engine::PipelineTopologySnapshot snapshot;
+    Engine::PipelineLatencyUpdate update;
+    status = engine_->capturePipelineTopology(descriptor.data(), bytes, snapshot);
+    if (status == ET_OK) status = Engine::preparePipelineTopology(snapshot, update);
+    if (status == ET_OK) status = engine_->publishPipelineTopology(snapshot, update);
+  } else {
+    status = engine_->configurePipeline(descriptor.data(), bytes);
+  }
+  if (status != ET_OK) {
+    setError(error, "Native DSP routing update failed with status " + std::to_string(status));
+    return false;
+  }
+  storeActiveDescriptorUnlocked(descriptor.data(), bytes);
   return true;
 }
 
@@ -804,14 +895,7 @@ bool EngineHost::updateDescriptor(const PipelineState &pipeline, std::string *er
       setError(error, "Changing the instrument channel width requires a pipeline rebuild.");
       return false;
     }
-    const auto status =
-        engine_->configurePipeline(descriptor.data(), static_cast<std::uint32_t>(descriptor.size()));
-    if (status != ET_OK) {
-      setError(error, "et_pipeline_configure failed with status " + std::to_string(status));
-      return false;
-    }
-    storeActiveDescriptorUnlocked(descriptor.data(),
-                                  static_cast<std::uint32_t>(descriptor.size()));
+    if (!publishDescriptorUnlocked(descriptor, true, error)) return false;
   } catch (const std::exception &exception) {
     setError(error, exception.what());
     return false;
@@ -883,14 +967,8 @@ bool EngineHost::applyDescriptorCommand(const AudioCommand &command,
     setError(error, "Changing the instrument channel width requires a pipeline rebuild.");
     return false;
   }
-  const auto status = engine_->configurePipeline(descriptor.data(),
-                                                  command.descriptorByteCount);
-  if (status != ET_OK) {
-    setError(error, "et_pipeline_configure failed with status " +
-                        std::to_string(status));
+  if (!publishDescriptorUnlocked(std::span(descriptor).first(command.descriptorByteCount), true, error))
     return false;
-  }
-  storeActiveDescriptorUnlocked(descriptor.data(), command.descriptorByteCount);
   (void)refreshLatencyUnlocked();
   appliedRevision = pipelinePlanRevision_.fetch_add(1, std::memory_order_acq_rel) + 1u;
   return true;
@@ -960,12 +1038,28 @@ bool EngineHost::updateParametersUnlocked(const std::uint32_t logicalId,
     return true;
   }
   if (!stageFloatsUnlocked(found->second, packed, paramsHash)) {
+    found->second.imageValid = false;
     return false;
   }
-  return parameterBytes.empty() ||
-         engine_->setInstanceParamBytes(found->second.instance, parameterBytes.data(),
-                                        static_cast<std::uint32_t>(parameterBytes.size()),
-                                        paramsHash, 0) == ET_OK;
+  auto &entry = found->second;
+  if (!parameterBytes.empty() &&
+      engine_->setInstanceParamBytes(entry.instance, parameterBytes.data(),
+                                     static_cast<std::uint32_t>(parameterBytes.size()),
+                                     paramsHash, 0) != ET_OK) {
+    entry.imageValid = false;
+    return false;
+  }
+  // The image storage is allocated during rebuild. Unusual size changes use
+  // the normal recreation path at the next structural edit.
+  if (entry.imageValid && entry.samplePlayerChannels == 0) {
+    entry.imageValid = packed.size() == entry.packedImage.size() &&
+        (parameterBytes.empty() || parameterBytes.size() == entry.byteImage.size());
+    if (entry.imageValid) {
+      std::copy(packed.begin(), packed.end(), entry.packedImage.begin());
+      std::copy(parameterBytes.begin(), parameterBytes.end(), entry.byteImage.begin());
+    }
+  }
+  return true;
 }
 
 bool EngineHost::updateParameters(const std::uint32_t logicalId,
@@ -1034,7 +1128,6 @@ bool EngineHost::stageAssetUnlocked(RuntimeAsset &asset, std::string *error) {
   if (found->second.contextuallyBypassed) {
     return true;
   }
-  const auto beginInfo = assetInfo(asset);
   if (found->second.assetBudget == kSfzAssetBudgetBytes && asset.slot == 0) {
     Engine::InstanceAssetSnapshot snapshot;
     Engine::InstanceAssetUpdate update;
@@ -1066,6 +1159,21 @@ bool EngineHost::stageAssetUnlocked(RuntimeAsset &asset, std::string *error) {
     restoreSoundFontMixerUnlocked(found->second);
     return true;
   }
+  const auto cached = assets_.find(assetKey(asset.logicalId, asset.slot));
+  if (cached != assets_.end() && cached->second.hasPreparer) {
+    Engine::InstanceAssetSnapshot snapshot;
+    Engine::InstanceAssetUpdate update;
+    if (engine_->captureInstanceAssetSnapshot(found->second.instance, asset.slot, snapshot) != ET_OK ||
+        !prepareGenericAsset(snapshot, update, asset) ||
+        engine_->applyInstanceAssetUpdate(update, true) != ET_OK) {
+      setError(error, "The effect could not load the asset. Check the file and try again.");
+      return false;
+    }
+    assetPreparationLatencyPolling_ |= assetPreparationPending(
+        engine_->instanceAssetState(found->second.instance, asset.slot));
+    return true;
+  }
+  const auto beginInfo = assetInfo(asset);
   auto *staging = engine_->beginInstanceAsset(found->second.instance, asset.slot, beginInfo);
   if (staging == nullptr) {
     setError(error, "DSP asset could not be staged");
@@ -1089,54 +1197,56 @@ bool EngineHost::refreshAssetStatesUnlocked() noexcept {
     const auto slot = static_cast<std::uint32_t>(key);
     auto state = static_cast<std::uint32_t>(ET_ASSET_STATE_NONE);
     if (instance != instances_.end() && !instance->second.contextuallyBypassed) {
-      state = slot == 0 && instance->second.sampleAssetUnavailable
+      state = entry.replayFailed || (slot == 0 && instance->second.sampleAssetUnavailable)
           ? static_cast<std::uint32_t>(ET_ASSET_STATE_ERROR)
           : engine_->instanceAssetState(instance->second.instance, slot);
     }
     entry.state.store(state, std::memory_order_release);
-    const auto phase = state & 0xffu;
-    pending = pending || phase == ET_ASSET_STATE_STAGED ||
-              phase == ET_ASSET_STATE_PREPARING;
+    pending = pending || assetPreparationPending(state);
   }
   return pending;
 }
 
 bool EngineHost::supportsPreparedAsset(const std::uint32_t logicalId, const std::uint32_t slot) const {
   std::scoped_lock lock(engineMutex_);
-  const auto instance = instances_.find(logicalId);
-  return slot == 0 && instance != instances_.end() &&
-         instance->second.assetBudget == kSfzAssetBudgetBytes &&
-         !instance->second.contextuallyBypassed;
+  const auto cached = assets_.find(assetKey(logicalId, slot));
+  return cached != assets_.end() && cached->second.hasPreparer;
 }
 
 std::unique_ptr<EngineHost::PreparedAssetUpdate> EngineHost::createAssetUpdate(
     RuntimeAsset asset, const bool clear, std::string *error, const std::uint64_t requestRevision) {
   std::scoped_lock lock(engineMutex_);
   const auto instance = instances_.find(asset.logicalId);
-  const auto key = static_cast<std::uint64_t>(asset.logicalId) << 32u;
-  if (asset.slot != 0 || instance == instances_.end() ||
-      instance->second.assetBudget != kSfzAssetBudgetBytes || instance->second.contextuallyBypassed ||
-      assets_.find(key) == assets_.end()) {
-    setError(error, "The instrument is no longer available.");
+  const auto key = assetKey(asset.logicalId, asset.slot);
+  const auto cached = assets_.find(key);
+  if (instance == instances_.end() || cached == assets_.end() || !cached->second.hasPreparer) {
+    setError(error, "The effect is no longer available.");
     return {};
   }
-  auto footprintLimit = kSfzAssetBudgetBytes;
+  const auto budget = instance->second.assetBudget;
+  const auto samplePlayer = budget == kSfzAssetBudgetBytes && asset.slot == 0;
+  auto footprintLimit = budget;
   if (!clear) {
     const auto capacity = et_kernel_asset_capacity(instance->second.kernelIndex, asset.slot);
-    const auto remaining = remainingAssetBudgetUnlocked(key, kSfzAssetBudgetBytes);
-    if (!AssetLimits{capacity, kSfzAssetBudgetBytes}.accepts(asset.payload.size(), asset.footprintBytes) ||
+    const auto remaining = remainingAssetBudgetUnlocked(key, budget);
+    if (!AssetLimits{capacity, budget}.accepts(asset.payload.size(), asset.footprintBytes) ||
         asset.footprintBytes + retainedPageBytes(asset) > remaining) {
-      setError(error, "The instrument exceeds the available sample memory.");
+      setError(error, "The asset exceeds the available memory.");
       return {};
     }
     footprintLimit = std::min(capacity, remaining);
   }
   try {
     auto result = std::make_unique<PreparedAssetUpdate>();
-    sortSamplePages(asset);
-    // The renderer can finish sending a bank after the route changes. Native
-    // preparation must use the width of the destination instance.
-    asset.processingChannels = instance->second.samplePlayerChannels;
+    if (samplePlayer) {
+      sortSamplePages(asset);
+      // A bank may finish arriving after its render width changes.
+      asset.processingChannels = instance->second.samplePlayerChannels;
+    }
+    result->storage_->samplePlayer = samplePlayer;
+    result->storage_->reuseResident = !clear && !samplePlayer &&
+        hasResidentAsset(cached->second.state.load(std::memory_order_acquire)) &&
+        sameAsset(cached->second.asset, asset);
     result->storage_->asset = std::move(asset);
     result->storage_->owner = engine_.get();
     result->storage_->sampleRate = sampleRate_;
@@ -1145,11 +1255,11 @@ std::unique_ptr<EngineHost::PreparedAssetUpdate> EngineHost::createAssetUpdate(
     result->storage_->soundFont = instance->second.soundFont;
     result->storage_->clear = clear;
     result->storage_->requestRevision = requestRevision == 0
-        ? assets_.find(key)->second.requestRevision.load(std::memory_order_acquire)
+        ? cached->second.requestRevision.load(std::memory_order_acquire)
         : requestRevision;
     return result;
   } catch (const std::bad_alloc &) {
-    setError(error, "There is not enough memory to load the instrument.");
+    setError(error, "There is not enough memory to load the asset.");
     return {};
   }
 }
@@ -1163,18 +1273,20 @@ std::uint64_t EngineHost::supersedeAssetRequest(const std::uint32_t logicalId, c
 bool EngineHost::captureAssetUpdate(PreparedAssetUpdate &pending) noexcept {
   auto &storage = *pending.storage_;
   const auto instance = instances_.find(storage.asset.logicalId);
-  const auto cached = assets_.find(static_cast<std::uint64_t>(storage.asset.logicalId) << 32u);
+  const auto cached = assets_.find(assetKey(storage.asset.logicalId, storage.asset.slot));
   return cached != assets_.end() &&
          (storage.requestRevision == 0 || storage.requestRevision == cached->second.requestRevision.load(std::memory_order_acquire)) &&
          instance != instances_.end() &&
-         instance->second.samplePlayerChannels == storage.asset.processingChannels &&
+         (!storage.samplePlayer || instance->second.samplePlayerChannels == storage.asset.processingChannels) &&
          engine_->captureInstanceAssetSnapshot(instance->second.instance, storage.asset.slot,
                                                 storage.snapshot, 0.0) == ET_OK;
 }
 
 bool EngineHost::prepareAssetUpdate(PreparedAssetUpdate &pending) noexcept {
   auto &storage = *pending.storage_;
+  if (storage.reuseResident) return true;
   if (storage.clear) return Engine::prepareInstanceAssetClear(storage.snapshot, storage.update) == ET_OK;
+  if (!storage.samplePlayer) return prepareGenericAsset(storage.snapshot, storage.update, storage.asset);
   return prepareSamplePlayerAsset(*storage.owner, storage.snapshot, storage.update, storage.asset,
       storage.soundFont, storage.sampleRate, storage.maxFrames, storage.asset.processingChannels,
       storage.footprintLimit,
@@ -1184,16 +1296,21 @@ bool EngineHost::prepareAssetUpdate(PreparedAssetUpdate &pending) noexcept {
 bool EngineHost::applyAssetUpdate(PreparedAssetUpdate &pending,
                                   const bool allowPagedActivation) noexcept {
   auto &storage = *pending.storage_;
-  const auto generation = storage.clear ? 0u : storage.asset.streamGeneration;
+  const auto generation = storage.clear || !storage.samplePlayer ? 0u : storage.asset.streamGeneration;
   if (generation != 0u && !allowPagedActivation) return false;
-  const auto current = assets_.find(static_cast<std::uint64_t>(storage.asset.logicalId) << 32u);
+  const auto current = assets_.find(assetKey(storage.asset.logicalId, storage.asset.slot));
   const auto instance = instances_.find(storage.asset.logicalId);
   if (instance == instances_.end() ||
-      instance->second.samplePlayerChannels != storage.asset.processingChannels ||
+      (storage.samplePlayer && instance->second.samplePlayerChannels != storage.asset.processingChannels) ||
       current == assets_.end() || (storage.requestRevision != 0 &&
       storage.requestRevision != current->second.requestRevision.load(std::memory_order_acquire))) return false;
-  storage.applied = engine_->applyInstanceAssetUpdate(storage.update) == ET_OK;
-  if (storage.applied) {
+  if (storage.reuseResident) {
+    return hasResidentAsset(engine_->instanceAssetState(instance->second.instance, storage.asset.slot));
+  }
+  const auto previousLatency = engine_->instanceLatency(instance->second.instance);
+  storage.applied = engine_->applyInstanceAssetUpdate(storage.update, true) == ET_OK;
+  if (!storage.applied) return false;
+  if (storage.samplePlayer) {
     instance->second.midiRendering = false;
     if (!activateSamplePlayerStream(*engine_, instance->second.instance, generation,
                                     storage.failedActivation)) {
@@ -1204,17 +1321,23 @@ bool EngineHost::applyAssetUpdate(PreparedAssetUpdate &pending,
     }
     instance->second.sampleAssetUnavailable = false;
     if (!storage.clear) restoreSoundFontMixerUnlocked(instance->second);
-    current->second.state.store(
-        storage.clear ? ET_ASSET_STATE_NONE : ET_ASSET_STATE_ACTIVE, std::memory_order_release);
   }
-  return storage.applied;
+  const auto state = engine_->instanceAssetState(instance->second.instance, storage.asset.slot);
+  current->second.replayFailed = false;
+  current->second.state.store(state, std::memory_order_release);
+  assetPreparationLatencyPolling_ |= assetPreparationPending(state);
+  if (engine_->instanceLatency(instance->second.instance) != previousLatency) {
+    (void)refreshLatencyUnlocked();
+    pipelinePlanRevision_.fetch_add(1, std::memory_order_acq_rel);
+  }
+  return true;
 }
 
 void EngineHost::finishAssetUpdate(PreparedAssetUpdate &pending) {
   std::scoped_lock lock(engineMutex_);
   auto &storage = *pending.storage_;
   if (!storage.applied) return;
-  const auto cached = assets_.find(static_cast<std::uint64_t>(storage.asset.logicalId) << 32u);
+  const auto cached = assets_.find(assetKey(storage.asset.logicalId, storage.asset.slot));
   if (cached == assets_.end()) return;
   // Audio reads only the immutable map key and atomic state. The replay cache
   // and its old payload are owned solely by control, including reclamation.
@@ -1247,8 +1370,7 @@ bool EngineHost::setAsset(RuntimeAsset asset, std::string *error) {
     if (instance->second.contextuallyBypassed) {
       return true;
     }
-    const auto state = engine_->instanceAssetState(instance->second.instance, asset.slot) & 0xffu;
-    if (state >= ET_ASSET_STATE_STAGED && state <= ET_ASSET_STATE_ACTIVE) {
+    if (hasResidentAsset(engine_->instanceAssetState(instance->second.instance, asset.slot))) {
       (void)refreshAssetStatesUnlocked();
       return true;
     }
@@ -1263,6 +1385,7 @@ bool EngineHost::setAsset(RuntimeAsset asset, std::string *error) {
   try {
     assets_[key].asset = std::move(asset);
     assets_[key].budget = budget;
+    assets_[key].replayFailed = false;
   } catch (const std::bad_alloc &) {
     const auto found = instances_.find(logicalId);
     if (found != instances_.end() && !found->second.contextuallyBypassed) {
@@ -1300,13 +1423,18 @@ bool EngineHost::clearAsset(const std::uint32_t logicalId, const std::uint32_t s
     engine_->abortInstanceAsset(found->second.instance, slot);
   }
   const auto key = (static_cast<std::uint64_t>(logicalId) << 32u) | slot;
-  if (found != instances_.end() && found->second.assetBudget == kSfzAssetBudgetBytes && slot == 0) {
-    found->second.sampleAssetUnavailable = false;
-    found->second.midiRendering = false;
-    auto &cached = assets_[key];
-    cached.asset = {};
-    cached.asset.logicalId = logicalId;
-    cached.requestRevision.fetch_add(1, std::memory_order_acq_rel);
+  const auto cached = assets_.find(key);
+  if (cached != assets_.end() && found != instances_.end() &&
+      et_kernel_asset_capacity(found->second.kernelIndex, slot) != 0) {
+    if (found->second.assetBudget == kSfzAssetBudgetBytes && slot == 0) {
+      found->second.sampleAssetUnavailable = false;
+      found->second.midiRendering = false;
+    }
+    cached->second.asset = {};
+    cached->second.asset.logicalId = logicalId;
+    cached->second.asset.slot = slot;
+    cached->second.replayFailed = false;
+    cached->second.requestRevision.fetch_add(1, std::memory_order_acq_rel);
   } else {
     assets_.erase(key);
   }
@@ -1997,7 +2125,13 @@ void EngineHost::storeActiveDescriptorUnlocked(const std::uint8_t *descriptor,
     const auto logical = spectrumInstanceIds_.find(instance);
     if (logical != spectrumInstanceIds_.end()) {
       const auto entry = instances_.find(logical->second);
-      if (entry != instances_.end()) analysisNodes_[index] = &entry->second;
+      if (entry != instances_.end()) {
+        analysisNodes_[index] = &entry->second;
+        const auto channelSpec = descriptor[kPipelineDescriptorHeaderBytes +
+                                            index * kPipelineDescriptorNodeBytes + 7];
+        entry->second.renderChannels = samplePlayerProcessingChannels(
+            static_cast<std::int8_t>(channelSpec), channels_);
+      }
     }
   }
   if (hasSoundFont_) {

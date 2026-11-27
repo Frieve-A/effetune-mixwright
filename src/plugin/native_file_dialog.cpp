@@ -19,6 +19,18 @@ namespace {
 
 constexpr std::uintmax_t kMaximumPresetBytes = 8u * 1024u * 1024u;
 
+struct DialogFileType {
+  std::string_view extension;
+  const wchar_t *label;
+  const wchar_t *pattern;
+};
+
+constexpr DialogFileType kPresetFileType{
+    ".effetune_preset", L"EffeTune Mixwright preset", L"*.effetune_preset"};
+constexpr DialogFileType kBackupFileType{
+    ".effetune_backup", L"EffeTune Mixwright backup", L"*.effetune_backup"};
+constexpr DialogFileType kDiagnosticsFileType{".txt", L"Text document", L"*.txt"};
+
 void setError(std::string *destination, std::string message) {
   if (destination != nullptr) {
     *destination = std::move(message);
@@ -27,7 +39,7 @@ void setError(std::string *destination, std::string message) {
 
 bool hasExchangeExtension(const std::filesystem::path &path,
                           const std::string_view expected = ".effetune_preset") {
-  auto extension = path.extension().string();
+  auto extension = presetPathToUtf8(path.extension());
   std::transform(extension.begin(), extension.end(), extension.begin(),
                  [](const unsigned char value) { return static_cast<char>(std::tolower(value)); });
   return extension == expected;
@@ -50,31 +62,32 @@ private:
 template <typename Dialog>
 std::optional<std::filesystem::path> runWindowsDialog(const CLSID &classId,
                                                       const std::wstring &defaultName,
-                                                      const bool backup = false,
-                                                      const bool folder = false) {
+                                                      const DialogFileType *fileType = &kPresetFileType,
+                                                      std::string *error = nullptr) {
   ComScope com;
   Dialog *dialog = nullptr;
   if (FAILED(CoCreateInstance(classId, nullptr, CLSCTX_INPROC_SERVER,
                               __uuidof(Dialog), reinterpret_cast<void **>(&dialog)))) {
     return std::nullopt;
   }
-  if (folder) {
+  if (fileType == nullptr) {
     FILEOPENDIALOGOPTIONS options{};
     (void)dialog->GetOptions(&options);
     (void)dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
   } else {
     const COMDLG_FILTERSPEC filter[] = {
-        {backup ? L"EffeTune Mixwright backup" : L"EffeTune Mixwright preset",
-         backup ? L"*.effetune_backup" : L"*.effetune_preset"}, {L"All files", L"*.*"}};
-    (void)dialog->SetFileTypes(static_cast<UINT>(std::size(filter)), filter);
+        {fileType->label, fileType->pattern}, {L"All files", L"*.*"}};
+    (void)dialog->SetFileTypes(fileType == &kDiagnosticsFileType ? 1u : 2u, filter);
     (void)dialog->SetFileTypeIndex(1);
-    (void)dialog->SetDefaultExtension(backup ? L"effetune_backup" : L"effetune_preset");
+    (void)dialog->SetDefaultExtension(fileType->pattern + 2);
   }
   if (!defaultName.empty()) {
     (void)dialog->SetFileName(defaultName.c_str());
   }
-  if (dialog->Show(nullptr) != S_OK) {
+  const auto shown = dialog->Show(nullptr);
+  if (shown != S_OK) {
     dialog->Release();
+    if (error != nullptr && shown == HRESULT_FROM_WIN32(ERROR_CANCELLED)) error->clear();
     return std::nullopt;
   }
   IShellItem *item = nullptr;
@@ -91,10 +104,11 @@ std::optional<std::filesystem::path> runWindowsDialog(const CLSID &classId,
   CoTaskMemFree(value);
   item->Release();
   dialog->Release();
-  if (!folder && path.has_value() && !hasExchangeExtension(*path,
-      backup ? ".effetune_backup" : ".effetune_preset")) {
+  if (fileType != nullptr && path.has_value() && !hasExchangeExtension(*path, fileType->extension)) {
+    setError(error, "The selected filename has an unsupported extension. Choose a different name.");
     return std::nullopt;
   }
+  if (error != nullptr && path.has_value()) error->clear();
   return path;
 }
 
@@ -111,10 +125,11 @@ std::wstring utf8ToWide(const std::string_view value) {
 #elif defined(__APPLE__)
 std::optional<std::filesystem::path> runMacDialog(const bool save,
                                                   const std::string_view defaultName,
-                                                  const bool backup = false,
-                                                  const bool folder = false) {
+                                                  const DialogFileType *fileType = &kPresetFileType,
+                                                  std::string *error = nullptr) {
   using SendId = id (*)(id, SEL);
   using SendIdCString = id (*)(id, SEL, const char *);
+  using SendIdId = id (*)(id, SEL, id);
   using SendVoidId = void (*)(id, SEL, id);
   using SendInteger = long (*)(id, SEL);
   using SendCString = const char *(*)(id, SEL);
@@ -125,6 +140,7 @@ std::optional<std::filesystem::path> runMacDialog(const bool save,
       panelClass, sel_registerName(save ? "savePanel" : "openPanel"));
   if (panel == nullptr) return std::nullopt;
   if (!save) {
+    const auto folder = fileType == nullptr;
     using SendVoidBool = void (*)(id, SEL, bool);
     reinterpret_cast<SendVoidBool>(objc_msgSend)(panel, sel_registerName("setCanChooseDirectories:"), folder);
     reinterpret_cast<SendVoidBool>(objc_msgSend)(panel, sel_registerName("setCanChooseFiles:"), !folder);
@@ -137,8 +153,17 @@ std::optional<std::filesystem::path> runMacDialog(const bool save,
         std::string(defaultName).c_str());
     reinterpret_cast<SendVoidId>(objc_msgSend)(
         panel, sel_registerName("setNameFieldStringValue:"), name);
+    if (fileType == &kDiagnosticsFileType) {
+      const auto extension = reinterpret_cast<SendIdCString>(objc_msgSend)(
+          stringClass, sel_registerName("stringWithUTF8String:"), fileType->extension.data() + 1);
+      const auto types = reinterpret_cast<SendIdId>(objc_msgSend)(
+          reinterpret_cast<id>(objc_getClass("NSArray")), sel_registerName("arrayWithObject:"), extension);
+      reinterpret_cast<SendVoidId>(objc_msgSend)(panel, sel_registerName("setAllowedFileTypes:"), types);
+    }
   }
-  if (reinterpret_cast<SendInteger>(objc_msgSend)(panel, sel_registerName("runModal")) != 1) {
+  const auto response = reinterpret_cast<SendInteger>(objc_msgSend)(panel, sel_registerName("runModal"));
+  if (response != 1) {
+    if (error != nullptr && response == 0) error->clear();
     return std::nullopt;
   }
   const auto url = reinterpret_cast<SendId>(objc_msgSend)(panel, sel_registerName("URL"));
@@ -147,8 +172,12 @@ std::optional<std::filesystem::path> runMacDialog(const bool save,
       pathString, sel_registerName("UTF8String"));
   if (utf8 == nullptr) return std::nullopt;
   auto path = presetPathFromUtf8(utf8);
-  return folder || hasExchangeExtension(path, backup ? ".effetune_backup" : ".effetune_preset")
-      ? std::optional(path) : std::nullopt;
+  if (fileType != nullptr && !hasExchangeExtension(path, fileType->extension)) {
+    setError(error, "The selected filename has an unsupported extension. Choose a different name.");
+    return std::nullopt;
+  }
+  if (error != nullptr) error->clear();
+  return path;
 }
 #endif
 
@@ -156,9 +185,9 @@ std::optional<std::filesystem::path> runMacDialog(const bool save,
 
 std::optional<std::filesystem::path> chooseSfzFolder() {
 #if defined(_WIN32)
-  return runWindowsDialog<IFileOpenDialog>(CLSID_FileOpenDialog, {}, false, true);
+  return runWindowsDialog<IFileOpenDialog>(CLSID_FileOpenDialog, {}, nullptr);
 #elif defined(__APPLE__)
-  return runMacDialog(false, {}, false, true);
+  return runMacDialog(false, {}, nullptr);
 #else
   return std::nullopt;
 #endif
@@ -254,9 +283,21 @@ std::optional<std::filesystem::path> chooseBackupToSave(const std::string_view d
   auto name = std::filesystem::path(defaultName).filename().string();
   if (!name.ends_with(".effetune_backup")) name += ".effetune_backup";
 #if defined(_WIN32)
-  return runWindowsDialog<IFileSaveDialog>(CLSID_FileSaveDialog, utf8ToWide(name), true);
+  return runWindowsDialog<IFileSaveDialog>(CLSID_FileSaveDialog, utf8ToWide(name), &kBackupFileType);
 #elif defined(__APPLE__)
-  return runMacDialog(true, name, true);
+  return runMacDialog(true, name, &kBackupFileType);
+#else
+  return std::nullopt;
+#endif
+}
+
+std::optional<std::filesystem::path> chooseDiagnosticsToSave(std::string *error) {
+  setError(error, "Unable to open the save dialog. Try again.");
+#if defined(_WIN32)
+  return runWindowsDialog<IFileSaveDialog>(CLSID_FileSaveDialog,
+      L"effetune-mixwright-diagnostics.txt", &kDiagnosticsFileType, error);
+#elif defined(__APPLE__)
+  return runMacDialog(true, "effetune-mixwright-diagnostics.txt", &kDiagnosticsFileType, error);
 #else
   return std::nullopt;
 #endif

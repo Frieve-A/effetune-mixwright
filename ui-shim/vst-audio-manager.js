@@ -1361,19 +1361,35 @@ export class AudioManager extends BrowserAudioManager {
       midi.rows = [...midi.rows, ...rows.map(row => ({ ...row, position: row.seconds.toFixed(3) }))]
         .sort((left, right) => left.seconds - right.seconds).slice(-512);
     }
-    const { tempoBpm: bpm, ppqPosition: quarter, playing } = this.hostTransport ?? {};
+    // Host PPQ and transport time describe the same block. The MIDI packet can
+    // already include later blocks, so its position is only used for display.
+    const { tempoBpm: bpm, ppqPosition: quarter, midiTimeSeconds: beatPosition, playing } = this.hostTransport ?? {};
     const anchors = midi.anchors;
     midi.playing = playing === true;
-    if (!Number.isFinite(bpm) || bpm <= 0 || !Number.isFinite(quarter)) {
-      anchors.length = 0;
+    if (!Number.isFinite(bpm) || bpm <= 0 || !Number.isFinite(quarter) ||
+        !Number.isFinite(beatPosition) || beatPosition < 0) {
+      if (anchors.length) midi.anchors = [];
       return;
     }
     const previous = anchors.at(-1);
-    const predicted = previous && previous.quarter + (previous.playing ? (midiPosition - previous.position) * previous.bpm / 60 : 0);
+    const predicted = previous && previous.quarter + (previous.playing ? (beatPosition - previous.position) * previous.bpm / 60 : 0);
     if (!previous || previous.bpm !== bpm || previous.playing !== midi.playing || Math.abs(predicted - quarter) > 0.01) {
-      anchors.push({ position: midiPosition, quarter, bpm, playing: midi.playing });
+      anchors.push({ position: beatPosition, quarter, bpm, playing: midi.playing });
       if (anchors.length > 64) anchors.shift();
     }
+  }
+
+  getHostBeatPresentation() {
+    const midi = this.nativeMidi;
+    const anchors = midi?.anchors;
+    if (!anchors?.length) return null;
+    const beatAt = position => {
+      const anchor = anchors.findLast(item => item.position <= position) ?? anchors[0];
+      return { quarter: anchor.quarter + (anchor.playing ? (position - anchor.position) * anchor.bpm / 60 : 0),
+        bpm: anchor.bpm };
+    };
+    return { clockSource: anchors, position: midi.position, playing: midi.playing, speed: 1,
+      beat: beatAt(midi.position), beatAt };
   }
 
   getLiveMidiPresentation() {
@@ -1381,14 +1397,10 @@ export class AudioManager extends BrowserAudioManager {
     if (!midi || !(this.nativeMidiSeen || this.getCurrentPipeline().some(plugin =>
       plugin.constructor?.name === 'SoundFontPlayerPlugin' && plugin.enabled !== false))) return null;
     midi.state.prune(midi.position);
-    const beatAt = midi.anchors.length ? position => {
-      const anchor = midi.anchors.findLast(item => item.position <= position) ?? midi.anchors[0];
-      return { quarter: anchor.quarter + (anchor.playing ? (position - anchor.position) * anchor.bpm / 60 : 0),
-        bpm: anchor.bpm };
-    } : null;
+    const clock = this.getHostBeatPresentation();
     return { hasMidi: true, live: midi.state, position: midi.position, generation: midi.generation,
       playing: midi.playing, paused: !midi.playing, speed: 1, preparing: false,
-      eventRows: midi.rows, beat: beatAt?.(midi.position), beatAt };
+      eventRows: midi.rows, beat: clock?.beat, beatAt: clock?.beatAt ?? null };
   }
 
   hasSfzSampleStreaming() {

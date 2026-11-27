@@ -74,6 +74,7 @@ const effectLabelLocales = {
 };
 const vstLocaleAdditions = {
   en: {
+    'diagnostics.mixwrightCollectFailed': 'Diagnostic information could not be collected. Close this dialog and try again.',
     'roomEq.action.import': 'Import\u2026',
     'roomEq.import.corrected':
       'Export the original measurement from the desktop app and try again.',
@@ -83,6 +84,7 @@ const vstLocaleAdditions = {
     'roomEq.delete.error': 'The imported measurement could not be deleted.'
   },
   ja: {
+    'diagnostics.mixwrightCollectFailed': '診断情報を収集できませんでした。この画面を閉じて、もう一度お試しください。',
     'roomEq.action.import': '測定をインポート\u2026',
     'roomEq.import.corrected':
       '補正前の測定が必要です。デスクトップアプリで元の測定をエクスポートしてから、もう一度お試しください。',
@@ -218,12 +220,37 @@ await cp(path.join(projectRoot, 'ui-shim', 'vendor', 'jszip-3.10.2.min.js'),
 
 const appPath = path.join(output, 'js', 'app.js');
 let app = await readText(appPath);
-const originalImport = `import { AudioManager } from './audio-manager.js';`;
-if (!app.includes(originalImport)) {
-  throw new Error('Unable to locate the AudioManager import in js/app.js');
+for (const [original, replacement] of [
+  ["import { AudioManager } from './audio-manager.js';", "import { AudioManager } from '../vst-audio-manager.js';"],
+  ["import { AndroidAudioManager } from './android/audio-manager.js';\n", ''],
+  ["import { NativeAudioManager } from './native/audio-manager.js';\n", ''],
+  ["import { isAndroidHost } from './android/bridge.js';\n", ''],
+  ["import { LIBRARY_STYLESHEET } from './utils/app-stylesheets.js';\n", ''],
+  ["import { loadStylesheet, waitForStylesheets } from './utils/classic-script-loader.js';",
+    "import { waitForStylesheets } from './utils/classic-script-loader.js';"],
+  [`        const AudioManagerClass = dependencies.AudioManagerClass ||
+            (isAndroidHost() ? AndroidAudioManager :
+                ['wasapi','miniaudio'].includes(window.electronAPI?.audioEngine?.startupDriver?.()) ? NativeAudioManager : AudioManager);`,
+    '        const AudioManagerClass = dependencies.AudioManagerClass || AudioManager;'],
+  ["                if (isAndroidHost()) await import('./android/openhome.js');\n", ''],
+  ['        if (!(this.audioManager instanceof NativeAudioManager)) await this._reconcileOutputDevice();',
+    '        await this._reconcileOutputDevice();']
+]) {
+  if (app.split(original).length !== 2) throw new Error(`Unable to adapt VST startup: ${original}`);
+  app = app.replace(original, replacement);
 }
-app = app.replace(originalImport,
-  `import { AudioManager } from '../vst-audio-manager.js';`);
+const standaloneMusicStartup = /            \/\/ Signal to the main process that we're ready to receive music files\n[\s\S]*?\n            \}\n/;
+const prePresentationPlayback = /            \/\/ The archive picker needs a presented window[^\n]*\n[^\n]*isArchivePlaybackInput[^\n]*\n/;
+const androidPlaybackRestore = /            if \(isAndroidHost\(\)\) \{\n                if \(this\.audioManager\.snapshot\?\.playback\?\.queueLength\) \{[\s\S]*?\n            \}\n/;
+const postPresentationPlayback = /        if \(window\.pendingMusicFiles\?\.some\(isArchivePlaybackInput\)\)[^\n]*\n\n        if \(!isAndroidHost\(\)\) \{[\s\S]*?\n        \}\n\n/;
+const commandLineMusic = /    \/\*\*\n     \* Process command line arguments[\s\S]*?\n    async processCommandLineArguments\(\) \{[\s\S]*?\n    \}\n/;
+const archivePlaybackImport = "import { isArchivePlaybackInput } from './ui/audio-player/archive-playback-selection.js';\n";
+for (const workflow of [standaloneMusicStartup, prePresentationPlayback, androidPlaybackRestore, postPresentationPlayback, commandLineMusic]) {
+  if (!workflow.test(app)) throw new Error(`Unable to locate excluded music playback: ${workflow}`);
+  app = app.replace(workflow, '');
+}
+if (app.split(archivePlaybackImport).length !== 2) throw new Error('Unable to locate excluded archive playback import');
+app = app.replace(archivePlaybackImport, '');
 const remoteStartup = `            // LAN remote control (remote-v1); does nothing unless enabled in main.
             import('./remote/remote-control.js')
                 .then(module => module.startRemoteControl(window))
@@ -231,7 +258,7 @@ const remoteStartup = `            // LAN remote control (remote-v1); does nothi
 `;
 if (app.split(remoteStartup).length !== 2) throw new Error('Unable to locate excluded remote startup');
 app = app.replace(remoteStartup, '');
-const standaloneMidiStartup = /        const midiPreference = name => window\.audioPreferences\?\.\[name\][\s\S]*?        const midiOutputKey = midiPreference\('midiOutputDeviceKey'\);[\s\S]*?\n        \}\n/;
+const standaloneMidiStartup = /        const midiPreference = name => window\.audioPreferences\?\.\[name\][\s\S]*?        midiOutput\?\.catch\(error => \{[\s\S]*?\n        \}\);\n/;
 if (!standaloneMidiStartup.test(app)) throw new Error('Unable to locate the standalone MIDI device startup');
 app = app.replace(standaloneMidiStartup, '');
 const startupDspPrefetch = `        // Fetch and compile the WASM DSP while plugins load so worklet startup
@@ -253,6 +280,15 @@ app = app.replace(saveMeasurementHandoff, '').replace(configureMeasurementHandof
         this.uiManager.setError('Measure or check the speakers in the desktop app. Export the measurement as JSON and choose Import in Distortion Correction.', false);
     }
 `);
+for (const [original, replacement] of [
+  ["import { featureReturnTab, saveFeatureReturnTab, TRANSIENT_PIPELINE_STATE_STORAGE_KEY } from '../features/measurement/return-to-effetune.js';\n", ''],
+  ["const RELOAD_PIPELINE_RESTORE_VALUE = 'reload';", "const RELOAD_PIPELINE_RESTORE_VALUE = 'reload';\nconst TRANSIENT_PIPELINE_STATE_STORAGE_KEY = 'effetune_transient_pipeline_state';"],
+  ["return Boolean(featureReturnTab(windowRef)) || params.has('p') ||", "return params.has('p') ||"],
+  ['                saveFeatureReturnTab(null);\n', '']
+]) {
+  if (app.split(original).length !== 2) throw new Error(`Unable to adapt the standalone measurement return: ${original}`);
+  app = app.replace(original, replacement);
+}
 // The desktop measurement handoff can auto-adopt the next saved model.
 // Mixwright imports and selects the user's chosen file directly.
 const distortionPath = path.join(output, 'plugins', 'others', 'speaker_distortion_correction.js');
@@ -389,7 +425,6 @@ if (!restoreDoubleBlind.test(app)) {
 app = app.replace(restoreDoubleBlind, `    async restoreDoubleBlindTestFromUrl() {}
 
     setStartupWarning`);
-app = app.replace(/const LIBRARY_STYLESHEET = 'effetune-library\.css';\n/, '');
 const initialStartupClass = /function applyInitialStartupViewClass\(config, windowRef = window\) \{[\s\S]*?\n\}\n/;
 if (!initialStartupClass.test(app)) {
   throw new Error('Unable to locate the initial library startup class helper');
@@ -548,11 +583,34 @@ const visualizerSourcesPath = path.join(output, 'js', 'visualizer', 'visualizer-
 const visualizerSources = await readText(visualizerSourcesPath);
 const eventListProvider = /    getMidiEventList\(\) \{[\s\S]*?\n    \}(?=\n\n    _syncMidiMixerMetering)/;
 if (!eventListProvider.test(visualizerSources)) throw new Error('Unable to locate the Visualizer MIDI event list source');
-await writeFile(visualizerSourcesPath, visualizerSources.replace(eventListProvider, `    getMidiEventList() {
+const scoreBeatImport = "import { midiBeatAt } from '../midi/smf-timeline.js';\n";
+const scoreBeatModulator = `        const midi = this.modulatorKeys.beat ? this.getMidiPresentation() : null;
+        // MIDI playback supplies the file's quarter-note grid; otherwise extrapolate the
+        // detected beat between telemetry frames so every rendered frame moves smoothly.
+        const position = midi?.hasMidi && midi.timeline ? midiBeatAt(midi.timeline, midi.position).quarter
+            : beat.period > 0 ? beat.phase + Math.max(0, performance.now() / 1000 - beat.lastTime) / beat.period : null;`;
+if (visualizerSources.split(scoreBeatImport).length !== 2 || visualizerSources.split(scoreBeatModulator).length !== 2) {
+  throw new Error('Unable to locate the Visualizer beat modulation source');
+}
+await writeFile(visualizerSourcesPath, visualizerSources.replace(scoreBeatImport, '')
+  .replace(scoreBeatModulator, `        // Use the host beat grid when available, then fall back to the audio detector.
+        const clock = this.modulatorKeys.beat ? this.audioManager.getHostBeatPresentation?.() : null;
+        const position = clock?.beat.quarter ?? (beat.period > 0
+            ? beat.phase + Math.max(0, performance.now() / 1000 - beat.lastTime) / beat.period : null);`)
+  .replace(eventListProvider, `    getMidiEventList() {
         const presentation = this.getMidiPresentation();
         return presentation?.eventRows ? { live: true, rows: presentation.eventRows,
             position: presentation.eventRows.at(-1)?.seconds ?? 0 } : null;
     }`).replace("import { getMidiEventList } from '../midi/event-list.js';\n", ''), 'utf8');
+
+const visualizerAnalyzerPath = path.join(output, 'js', 'visualizer', 'visualizer-analyzer-display.js');
+const visualizerAnalyzer = await readText(visualizerAnalyzerPath);
+const visualizerRhythmClock = "            const clock = midi?.sourceKind === 'midi' && midi.beat ? midi : null;";
+if (visualizerAnalyzer.split(visualizerRhythmClock).length !== 2) {
+  throw new Error('Unable to locate the Visualizer Rhythm Analyzer clock');
+}
+await writeFile(visualizerAnalyzerPath, visualizerAnalyzer.replace(visualizerRhythmClock,
+  `            const clock = item.params?.preferMidi === false ? null : this.sources.audioManager.getHostBeatPresentation?.();`), 'utf8');
 
 const midiEventListPath = path.join(output, 'js', 'visualizer', 'visualizer-midi-event-list.js');
 const midiEventList = await readText(midiEventListPath);
@@ -594,7 +652,7 @@ await writeFile(tourPath, tour, 'utf8');
 const eventHandlerPath = path.join(output, 'js', 'ui', 'pipeline', 'ui-event-handler.js');
 let eventHandler = await readText(eventHandlerPath);
 const musicAttachmentsImport = "import { attachLyricsFiles, attachArtworkFiles } from '../audio-player/lyrics-file-links.js';\n";
-const musicExtensions = /^import \{ SUPPORTED_AUDIO_EXTENSIONS \} from '\.\.\/\.\.\/library\/constants\.js';\n\nconst PLAYBACK_AUDIO_EXTENSIONS[\s\S]*?\n\}(?=\n\nfunction isPlaylistFile)/m;
+const musicExtensions = /^import \{ SUPPORTED_AUDIO_EXTENSIONS \} from '\.\.\/\.\.\/library\/constants\.js';\nimport \{ getArchiveFormat \} from '\.\.\/\.\.\/library\/archive\/archive-reader\.js';\n\nconst PLAYBACK_AUDIO_EXTENSIONS[\s\S]*?(const PLAYLIST_EXTENSION_PATTERN = [^\n]+)\n\nfunction isSupportedPlaybackAudioFile\(file\) \{[\s\S]*?\n\}/m;
 const musicFiles = /                    \/\/ Check for music files\n                    const musicFiles = files\.filter\(isSupportedPlaybackAudioFile\);\n/;
 const musicDrop = /                    \/\/ Process music files \(if any and no preset files\)\n[\s\S]*?\n                    \}(?=\s*return false;)/;
 if (eventHandler.split(musicAttachmentsImport).length !== 2 || !musicDrop.test(eventHandler) ||
@@ -602,7 +660,7 @@ if (eventHandler.split(musicAttachmentsImport).length !== 2 || !musicDrop.test(e
   throw new Error('Unable to locate the excluded music lyrics attachment workflow');
 }
 eventHandler = eventHandler.replace(musicAttachmentsImport, '').replace(musicDrop, '')
-  .replace(musicExtensions, 'const PLAYLIST_EXTENSION_PATTERN = /\\.(m3u8?|pls|xspf)$/i;')
+  .replace(musicExtensions, '$1')
   .replace(musicFiles, '');
 await writeFile(eventHandlerPath, eventHandler, 'utf8');
 
@@ -649,6 +707,17 @@ pitchMeter = pitchMeter.replace(pitchMeterTelemetryStart, `        const snapsho
         }
         if (this.activeGeneration === null) {`);
 await writeFile(pitchMeterPath, pitchMeter, 'utf8');
+
+const rhythmAnalyzerPath = path.join(output, 'plugins', 'analyzer', 'rhythm_analyzer.js');
+const rhythmAnalyzer = await readText(rhythmAnalyzerPath);
+const rhythmScoreClock = `        // The effect follows the music player's MIDI score; the Visualizer item receives its own snapshots.
+        const audioManager = window.audioManager;
+        const clock = audioManager?.powerPolicyController?.player?.contextManager?.getMidiBeatClock?.() ?? null;`;
+if (rhythmAnalyzer.split(rhythmScoreClock).length !== 2) {
+  throw new Error('Unable to locate the Rhythm Analyzer MIDI clock');
+}
+await writeFile(rhythmAnalyzerPath, rhythmAnalyzer.replace(rhythmScoreClock, `        const audioManager = window.audioManager;
+        const clock = audioManager?.getHostBeatPresentation?.() ?? null;`), 'utf8');
 
 const fifteenBandGeqPath = path.join(output, 'plugins', 'eq', 'fifteen_band_geq.js');
 let fifteenBandGeq = await readText(fifteenBandGeqPath);
@@ -753,19 +822,19 @@ await writeFile(historyPath, history, 'utf8');
 const itemBuilderPath = path.join(output, 'js', 'ui', 'pipeline', 'pipeline-item-builder.js');
 let itemBuilder = await readText(itemBuilderPath);
 const saveUIState = `    saveUIState() {
-        this.pipelineManager?.historyManager?.saveState();`;
+        this.pipelineManager?.historyManager?.saveState({ uiOnly: true });`;
 if (itemBuilder.split(saveUIState).length !== 2) {
   throw new Error('Unable to locate effect UI state persistence');
 }
 itemBuilder = itemBuilder.replace(saveUIState, `    saveUIState() {
         this.audioManager.persistPluginUIState();
-        this.pipelineManager?.historyManager?.saveState();`);
+        this.pipelineManager?.historyManager?.saveState({ uiOnly: true });`);
 await writeFile(itemBuilderPath, itemBuilder, 'utf8');
 
 const sectionHandlerPath = path.join(output, 'js', 'ui', 'pipeline', 'pipeline-section-handler.js');
 let sectionHandler = await readText(sectionHandlerPath);
 const sectionUIState = `        this.updateAllTooltips();
-        this.pipelineManager?.historyManager?.saveState();
+        this.pipelineManager?.historyManager?.saveState({ uiOnly: true });
         this.pipelineCore.updateURL();`;
 if (sectionHandler.split(sectionUIState).length !== 2) {
   throw new Error('Unable to locate section UI state persistence');
@@ -958,20 +1027,18 @@ uiManager = uiManager.replace(urlReflectionGate, `        // The VST WebView has
         // would only re-encode the whole pipeline on every parameter change.
         this.urlReflectionEnabled = false;`);
 for (const excludedImport of [
-  `import { attachLyricsFiles, attachArtworkFiles } from './ui/audio-player/lyrics-file-links.js';\n`,
-  `import { getDsdPlaybackErrorKey } from './ui/audio-player/dsd-source.js';\n`,
-  `import { SCORE_EXTENSIONS } from './midi/score-file.js';\n`,
-  `import { PipelineAnalyzerController } from './pipeline-analyzer/controller.js';\n`,
-  `import { PipelineAnalyzerUI } from './pipeline-analyzer/ui.js';\n`,
-  `import { AudioPlayer } from './ui/audio-player.js';\n`,
-  `import { LibraryManagerV2 } from './library/library-manager-v2.js';\n`,
-  `import { createWebCatalogRecoveryController } from './library/repository/catalog-client-factory.js';\n`,
-  `import { LibraryView } from './ui/library/library-view.js';\n`,
-  `import { CatalogPlaybackBridge } from './ui/audio-player/catalog-playback-bridge.js';\n`,
-  `import { resolveWebPlaybackSelection } from './ui/playback-selection-router.js';\n`,
-  `import { resolveWebCueSiblingFiles } from './ui/web-cue-source-resolver.js';\n`
+  "import { beginDiagnosticSelection, diagnosticTrackNames } from './diagnostics/diagnostic-log.js';\n",
+  "import { readPlaybackSessionMarker, writePlaybackSessionMarker } from './ui/audio-player/playback-session-marker.js';\n",
+  "import { LIBRARY_STYLESHEET, PIPELINE_ANALYZER_STYLESHEET } from './utils/app-stylesheets.js';\n",
+  "import { getDsdPlaybackErrorKey } from './ui/audio-player/dsd-source.js';\n",
+  "import { ARCHIVE_EXTENSIONS } from './library/archive/archive-reader.js';\n",
+  "import { SCORE_EXTENSIONS } from './midi/score-file.js';\n",
+  "import { attachLyricsFiles, attachArtworkFiles, getLyricsFiles, getArtworkFiles } from './ui/audio-player/lyrics-file-links.js';\n",
+  "import { expandArchivePlaybackSelection, isArchivePlaybackInput } from './ui/audio-player/archive-playback-selection.js';\n",
+  "import { loadClassicScript, loadStylesheet, waitForStylesheets } from './utils/classic-script-loader.js';\n"
 ]) {
-  if (uiManager.includes(excludedImport)) uiManager = uiManager.replace(excludedImport, '');
+  if (uiManager.split(excludedImport).length !== 2) throw new Error(`Unable to locate excluded dependency: ${excludedImport}`);
+  uiManager = uiManager.replace(excludedImport, '');
 }
 const musicInitializers = `        this.initOpenMusicButton();
         this.initOpenLibraryButton();
@@ -1012,7 +1079,9 @@ uiManager = uiManager.replace(libraryRecoveryInitialization, `        this.libra
             available: false,
             canReset: false
         };`);
-uiManager = uiManager.replace("        loadStylesheet('effetune-library.css');\n", '');
+const libraryRecoveryStyle = /        \/\/ The shell is displayed without loading the library feature modules, so the\n        \/\/ stylesheet they normally pull in has to be requested here as well\.\n        loadStylesheet\(LIBRARY_STYLESHEET\);\n/;
+if (!libraryRecoveryStyle.test(uiManager)) throw new Error('Unable to locate the standalone library recovery stylesheet loader');
+uiManager = uiManager.replace(libraryRecoveryStyle, '');
 const webLibraryRecoveryMethod = /    async ensureWebLibraryRecoveryController\(\) \{[\s\S]*?\n    \}\n\n    deferLibraryStartupView\(initialView\)/;
 if (!webLibraryRecoveryMethod.test(uiManager)) {
   throw new Error('Unable to locate current web-library recovery loader');
@@ -1029,30 +1098,20 @@ uiManager = uiManager.replace(libraryManagerMethod,
   `    async ensureLibraryManager() { return null; }
 
     createLibraryManager()`);
-const audioPlayerMethod = /    async createAudioPlayer\(filePaths, replaceExisting = false\) \{[\s\S]*?\n    \}\n\n    \/\*\*\n     \* Load a preset/;
+const audioPlayerMethod = /    \/\*\*\n     \* Create audio player for music file playback[\s\S]*?\n    async _createAudioPlayer\([^\n]*\) \{[\s\S]*?\n    \}\n\n(?=    getPlaybackTarget\()/;
 if (!audioPlayerMethod.test(uiManager)) {
-  throw new Error('Unable to locate current lazy audio-player method');
+  throw new Error('Unable to locate audio-player creation and playback session restoration');
 }
 uiManager = uiManager.replace(audioPlayerMethod,
-  `    async createAudioPlayer() { return null; }
-
-    /**
-     * Load a preset`);
-const webPlaybackSelectionMethod = /    async openWebPlaybackSelection\(files, gestureResume, \{ fileHandles = null \} = \{\}\) \{[\s\S]*?\n    \}\n\n    \/\*\*\n     \* Initialize music library button/;
-if (!webPlaybackSelectionMethod.test(uiManager)) {
-  throw new Error('Unable to locate current web playback selection method');
-}
+  '    async createAudioPlayer() { return null; }\n\n');
 const webMusicPickerConstants = /^const WEB_MUSIC_FILE_ACCEPT = [\s\S]*?^\}\];\n/m;
-const webMusicPicker = /    initOpenMusicButton\(\) \{[\s\S]*?(?=    async openWebPlaybackSelection\()/;
-if (!webMusicPickerConstants.test(uiManager) || !webMusicPicker.test(uiManager)) {
-  throw new Error('Unable to locate the excluded music file picker');
+const webMusicPicker = /    initOpenMusicButton\(\) \{[\s\S]*?    async expandArchivePlaybackFiles\([^\n]*\) \{[\s\S]*?\n    \}\n\n(?=    \/\*\*\n     \* Initialize music library button)/;
+const webMusicPickerPlatform = /function usesIOSFilePicker\(windowRef = window\) \{[\s\S]*?\n\}\n\n/;
+const playbackSelectionHelpers = /function fileExtension\(name\) \{[\s\S]*?\nfunction beginPlaybackSelectionDiagnostics\(files\) \{[\s\S]*?\n\}\n\n/;
+for (const workflow of [webMusicPickerConstants, webMusicPicker, webMusicPickerPlatform, playbackSelectionHelpers]) {
+  if (!workflow.test(uiManager)) throw new Error(`Unable to locate excluded music file selection: ${workflow}`);
+  uiManager = uiManager.replace(workflow, '');
 }
-uiManager = uiManager.replace(webMusicPickerConstants, '').replace(webMusicPicker, '');
-uiManager = uiManager.replace(webPlaybackSelectionMethod,
-  `    async openWebPlaybackSelection() { return false; }
-
-    /**
-     * Initialize music library button`);
 const libraryShortcut = /\n            if \(\(e\.ctrlKey \|\| e\.metaKey\) && !e\.shiftKey && !e\.altKey && String\(e\.key\)\.toLowerCase\(\) === 'l'\) \{[\s\S]*?\n            \}\n/;
 if (!libraryShortcut.test(uiManager)) {
   throw new Error('Unable to locate the music-library keyboard shortcut');
@@ -1137,6 +1196,19 @@ await rm(path.join(output, 'js', 'browser'), { recursive: true, force: true });
 
 const electronIntegrationPath = path.join(output, 'js', 'electron-integration.js');
 let electronIntegration = await readText(electronIntegrationPath);
+const electronArchiveImport = "import { isArchivePlaybackInput } from './ui/audio-player/archive-playback-selection.js';\n";
+const desktopMusicEvents = /    \/\/ Listen for open music file request from main process\n[\s\S]*?(?=    \/\/ Listen for process audio files request)/;
+const audioConfigEvent = /    \/\/ Listen for config audio request from main process\n[\s\S]*?\n    \}\);\n/;
+const desktopAudioConfiguration = /  \/\*\*\n   \* Get available audio devices\n[\s\S]*?\n  async showAudioConfigDialog\([^\n]*\) \{[\s\S]*?\n  \}\n\n/;
+const diagnosticsEvent = /    window\.electronAPI\.onShowDiagnostics\(\(\) => \{[\s\S]*?\n    \}\);\n/;
+if (electronIntegration.split(electronArchiveImport).length !== 2) {
+  throw new Error('Unable to locate the desktop archive playback import');
+}
+electronIntegration = electronIntegration.replace(electronArchiveImport, '');
+for (const workflow of [desktopMusicEvents, audioConfigEvent, desktopAudioConfiguration, diagnosticsEvent]) {
+  if (!workflow.test(electronIntegration)) throw new Error(`Unable to locate excluded desktop integration: ${workflow}`);
+  electronIntegration = electronIntegration.replace(workflow, '');
+}
 const documentationLinkPatch = /  patchDocumentationLinks\(\) \{[\s\S]*?\n  \}\n\n  \/\*\*\n   \* Initialize event listeners/;
 if (!documentationLinkPatch.test(electronIntegration)) {
   throw new Error('Unable to locate the Electron documentation-link patch');
@@ -1148,6 +1220,107 @@ electronIntegration = electronIntegration.replace(documentationLinkPatch,
    * Initialize event listeners`);
 electronIntegration = applyProductBranding(electronIntegration);
 await writeFile(electronIntegrationPath, electronIntegration, 'utf8');
+
+const diagnosticsDialogPath = path.join(output, 'js', 'diagnostics', 'diagnostic-dialog.js');
+let diagnosticsDialog = await readText(diagnosticsDialogPath);
+const diagnosticsPlatform = /^import \{ AndroidDocuments \}[^\n]*\n[\s\S]*?(?=export async function openDiagnosticDialog)/;
+const diagnosticsOptions = '    win = window, translate = (_, fallback) => fallback, collect = collectDiagnosticFile, androidDocuments';
+const diagnosticsDescription = /        element\('p', '', translate\('diagnostics\.intro',[\s\S]*?You can edit it after saving\.'\)\)\);/;
+const diagnosticsSave = `                const result = await saveFile(win, file, androidDocuments);
+                if (result === 'saved') status.textContent = translate('diagnostics.saved', 'File saved.');
+                if (result === 'download') status.textContent = translate('diagnostics.download', 'Download started.');`;
+if (!diagnosticsPlatform.test(diagnosticsDialog) || !diagnosticsDescription.test(diagnosticsDialog) ||
+    diagnosticsDialog.split(diagnosticsOptions).length !== 2 || diagnosticsDialog.split(diagnosticsSave).length !== 2) {
+  throw new Error('Unable to adapt the standalone diagnostic collection and save workflow');
+}
+diagnosticsDialog = diagnosticsDialog.replace(diagnosticsPlatform, 'const SUMMARY_REFRESH_MS = 1000;\n\n')
+  .replace(diagnosticsOptions, '    win = window, translate = (_, fallback) => fallback, collect, save: saveFile')
+  .replace(diagnosticsDescription, `        element('p', '', translate('diagnostics.mixwrightIntro',
+            'The file contains Mixwright audio settings and processing status. Nothing is sent automatically.')));`)
+  .replace(diagnosticsSave, `                if (await saveFile(file) === 'saved') {
+                    status.textContent = translate('diagnostics.saved', 'File saved.');
+                }`);
+for (const [original, replacement] of [
+  [`    let refreshTimer;
+    const dismiss = () => {`, `    let refreshTimer;
+    let dismissed = false;
+    const dismiss = () => {
+        dismissed = true;`],
+  ['        const file = await collect(win, translate);', `        const file = await collect(win, translate);
+        if (dismissed) return;`],
+  ['            if (refreshing) return;', '            if (dismissed || refreshing) return;'],
+  ['                if (overview.textContent !== summary) overview.textContent = summary;',
+    '                if (!dismissed && overview.textContent !== summary) overview.textContent = summary;'],
+  ["            } catch (error) { console.warn('Diagnostic summary refresh:', error); }", `            } catch (error) {
+                if (!dismissed) console.warn('Diagnostic summary refresh:', error);
+            }`],
+  ['\n    } catch (error) { showFailure(error); }\n}', `
+    } catch (error) {
+        if (dismissed) return;
+        console.error('Diagnostic file collection:', error);
+        overview.textContent = translate('diagnostics.mixwrightCollectFailed',
+            'Diagnostic information could not be collected. Close this dialog and try again.');
+    }
+}`]
+]) {
+  if (diagnosticsDialog.split(original).length !== 2) throw new Error('Unable to adapt the diagnostics dialog lifecycle');
+  diagnosticsDialog = diagnosticsDialog.replace(original, replacement);
+}
+await writeFile(diagnosticsDialogPath, diagnosticsDialog, 'utf8');
+
+const stateManagerPath = path.join(output, 'js', 'ui', 'state-manager.js');
+let stateManager = await readText(stateManagerPath);
+for (const integration of [
+  "import { openDiagnosticDialog } from '../diagnostics/diagnostic-dialog.js';\n",
+  "        this.diagnosticsSettingsButton = document.getElementById('diagnosticsSettingsButton');\n",
+  "        this.diagnosticsSettingsButton?.addEventListener('click', () => this.runMenuAction(() => this.openDiagnostics()));\n",
+  `        if (this.diagnosticsSettingsButton) {
+            this.diagnosticsSettingsButton.textContent = this.translate('menu.help.diagnostics', 'Diagnostic Information…');
+            this.diagnosticsSettingsButton.hidden = isElectron;
+        }
+`,
+  `    openDiagnostics() {
+        return openDiagnosticDialog({ translate: (key, fallback) => this.translate(key, fallback) });
+    }
+
+`
+]) {
+  if (stateManager.split(integration).length !== 2) throw new Error('Unable to locate the standalone diagnostics menu');
+  stateManager = stateManager.replace(integration, '');
+}
+await writeFile(stateManagerPath, stateManager, 'utf8');
+
+const mobileMenuPath = path.join(output, 'js', 'ui', 'mobile-menu.js');
+const mobileMenu = await readText(mobileMenuPath);
+const mobileDiagnostics = "            this.panel.appendChild(this.createLocalizedAction('menu.help.diagnostics', 'Diagnostic Information…', () => this.uiManager.stateManager?.openDiagnostics?.()));\n";
+if (mobileMenu.split(mobileDiagnostics).length !== 2) throw new Error('Unable to locate the standalone mobile diagnostics action');
+await writeFile(mobileMenuPath, mobileMenu.replace(mobileDiagnostics, ''), 'utf8');
+
+const mobileNavPath = path.join(output, 'js', 'ui', 'mobile-nav.js');
+const mobileNav = await readText(mobileNavPath);
+const mobileFeatureReturnImport = "import { featureReturnTab } from '../../features/measurement/return-to-effetune.js';\n";
+const mobileFeatureReturn = "featureReturnTab() || (params.get('restorePipeline') === 'transient' ? 'effects' : null)";
+if (mobileNav.split(mobileFeatureReturnImport).length !== 2 || mobileNav.split(mobileFeatureReturn).length !== 2) {
+  throw new Error('Unable to locate the standalone mobile feature return');
+}
+await writeFile(mobileNavPath, mobileNav.replace(mobileFeatureReturnImport, '')
+  .replace(mobileFeatureReturn, "params.get('restorePipeline') === 'transient' ? 'effects' : null"), 'utf8');
+
+const assetBrowserPath = path.join(output, 'js', 'ui', 'asset-library-browser.js');
+let assetBrowser = await readText(assetBrowserPath);
+for (const integration of [
+  "import { isAndroidHost } from '../android/bridge.js';\n",
+  "import { selectAndroidFolderFiles } from '../android/folder-import.js';\n",
+  `    if (isAndroidHost()) {
+      await runImport(async options => service.importFiles(await selectAndroidFolderFiles(options), options), true);
+      return;
+    }
+`
+]) {
+  if (assetBrowser.split(integration).length !== 2) throw new Error('Unable to locate the Android asset folder picker');
+  assetBrowser = assetBrowser.replace(integration, '');
+}
+await writeFile(assetBrowserPath, assetBrowser, 'utf8');
 
 for (const relativePath of [
   ['js', 'electron', 'presetIntegration.js'],
@@ -1210,6 +1383,13 @@ for (const localeFile of await readdir(localesPath)) {
 
 const browserAudioManagerPath = path.join(output, 'js', 'audio-manager.js');
 let browserAudioManager = await readText(browserAudioManagerPath);
+const replayGainImport = "import { replayGainSettings } from './ui/audio-player/replay-gain.js';\n";
+const replayGainPreferences = /    const replayGain = replayGainSettings\(nextPreferences\);\n[\s\S]*?\n    \}\n/;
+if (browserAudioManager.split(replayGainImport).length !== 2 || !replayGainPreferences.test(browserAudioManager)) {
+  throw new Error('Unable to locate the excluded ReplayGain player preferences');
+}
+browserAudioManager = browserAudioManager.replace(replayGainImport, '').replace(replayGainPreferences, '')
+  .replace('the changed Player settings (Gapless Playback and ReplayGain)', 'the changed gapless playback setting');
 const audioEncoderImport = `import { AudioEncoder } from './audio/audio-encoder.js';\n`;
 if (browserAudioManager.includes(audioEncoderImport)) {
   browserAudioManager = browserAudioManager.replace(audioEncoderImport, '');
@@ -1244,8 +1424,8 @@ await writeFile(browserAudioManagerPath, browserAudioManager, 'utf8');
 const configIntegrationPath = path.join(output, 'js', 'electron', 'configIntegration.js');
 let configIntegration = await readText(configIntegrationPath);
 const networkSettingsImport = "import { NetworkMusicSettings } from '../network-music/settings-view.js';\n";
-const networkSettingsConstruction = `  const networkSettings = isElectron ? new NetworkMusicSettings({
-    root: document.getElementById('config-panel-network'), api: networkMusicAPI, remoteSettings: remoteControlSettings, translate: t
+const networkSettingsConstruction = `  const networkSettings = (networkMusicAPI || remoteControlSettings) ? new NetworkMusicSettings({
+    root: document.getElementById('config-panel-network'), api: networkMusicAPI ?? {}, remoteSettings: remoteControlSettings, translate: t
   }) : null;
   await networkSettings?.mount();`;
 const networkSettingsRefresh = 'await Promise.all([refreshOpenHomeStatus(), refreshAirPlayStatus(), refreshNetworkOutputStatus(), refreshLibrarySharing()]);';
@@ -1283,7 +1463,7 @@ configIntegration = configIntegration.replace(configCategories,
 configIntegration = configIntegration.replace(configPanels,
   '${Object.keys(categoryPanels).map(category => `\n          <div class="config-category-panel" id="config-panel-${category}" hidden>');
 const browserStartup = /            \$\{isElectron \? `<div class="radio-container">\n              <input type="radio" name="startup-view" id="startup-view-browser"[\s\S]*?\n            <\/div>` : ''\}\n/;
-const browserCategory = /      browser: `[\s\S]*?`,\n(?=      network:)/;
+const browserCategory = /    \.\.\.\(isElectron \? \{\n      browser: `[\s\S]*?`,\n    \} : \{\}\),\n/;
 const startupChoices = "const startupViews = isElectron ? ['effects', 'library', 'visualizer', 'browser'] : ['effects', 'library', 'visualizer'];";
 if (!browserStartup.test(configIntegration) || !browserCategory.test(configIntegration) ||
     !configIntegration.includes(startupChoices)) {

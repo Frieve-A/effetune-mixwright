@@ -22,6 +22,7 @@ const columns = await readFile(
 const audioAdapter = await readFile(path.join(assets, 'vst-audio-manager.js'), 'utf8');
 const bootstrap = await readFile(path.join(assets, 'vst-bootstrap.js'), 'utf8');
 const uiManager = await readFile(path.join(assets, 'js', 'ui-manager.js'), 'utf8');
+const diagnosticsDialog = await readFile(path.join(assets, 'js', 'diagnostics', 'diagnostic-dialog.js'), 'utf8');
 const electronIntegration = await readFile(
   path.join(assets, 'js', 'electron-integration.js'), 'utf8');
 const presetIntegration = await readFile(
@@ -64,6 +65,13 @@ if (!backupArchive.includes("new URL('../vendor/jszip-3.10.2.min.js', import.met
     backupArchive.includes('jszip-3.10.1.min.js')) {
   throw new Error('The backup archive loader does not use the bundled JSZip patch release');
 }
+if (/^import\s/m.test(diagnosticsDialog) ||
+    !diagnosticsDialog.includes('await collect(win, translate)') ||
+    !diagnosticsDialog.includes('await saveFile(file)') ||
+    diagnosticsDialog.includes('diagnostics.privacy') ||
+    electronIntegration.includes('onShowDiagnostics(')) {
+  throw new Error('The diagnostics dialog must use the VST collector and save callbacks');
+}
 
 const requiredFiles = [
   'vst-bootstrap.js',
@@ -80,6 +88,7 @@ const requiredFiles = [
   'js/ui/double-blind-test/pipeline-availability.js',
   'js/library/metadata/text-encoding.js',
   'js/ui/onboarding-tour.js',
+  'js/diagnostics/diagnostic-dialog.js',
   'js/startup.js',
   'THIRD-PARTY-NOTICES.txt',
   'plugins/plugins.txt',
@@ -119,6 +128,7 @@ const requiredHtml = [
   '<meta property="og:site_name" content="EffeTune Mixwright">',
   '<meta name="twitter:title" content="EffeTune Mixwright - Real-time Audio Effect Processor">',
   'alt="EffeTune Mixwright Icon"',
+  'id="diagnosticsSettingsButton"',
   'vst-bootstrap.js',
   'js/startup.js',
   'href="css/effetune.css"',

@@ -547,6 +547,12 @@ public:
     return processor.controlEngineClaims_.load(std::memory_order_seq_cst);
   }
 
+  static Steinberg::tresult processDuringEngineMutation(
+      EffeTuneProcessor &processor, Steinberg::Vst::ProcessData &data) {
+    const EffeTuneProcessor::EngineMutationWindow window{processor};
+    return processor.process(data);
+  }
+
   static void deferPipelinePlanRetry(EffeTuneProcessor &processor,
                                      const std::chrono::milliseconds delay) noexcept {
     processor.pipelinePlanRetryDeadline_ = std::chrono::steady_clock::now() + delay;
@@ -3409,6 +3415,12 @@ void testFailedTransactionRetriesLatestAutomationAndNotifiesOnce() {
   expect(processor->process(data) == kResultOk,
          "an unsupported buffer fails the block that carries the automation");
 
+  const auto report = choc::json::parse(processor->handleUiMessage(R"({"type":"diagnostics/info"})"));
+  expect(report["processingFailureCount"].getWithDefault<int>(0) == 1 &&
+             report["lastProcessingFailure"].getWithDefault<std::string>({}).find("audio buffer") !=
+                 std::string::npos && !report.hasObjectMember("automationDeltas"),
+         "the exported diagnostics describe the failure without consuming native events");
+
   const auto diagnostic = hostInfo(*processor);
   expect(diagnostic["diagnostics"].size() == 1 &&
              diagnostic["diagnostics"][0]["code"].getWithDefault<std::string>({}) ==
@@ -3433,6 +3445,12 @@ void testFailedTransactionRetriesLatestAutomationAndNotifiesOnce() {
   }
   expect(hostInfo(*processor)["diagnostics"].size() == 0,
           "drained transaction failure is not notified again after recovery");
+  const auto reportAfterRecovery = choc::json::parse(
+      processor->handleUiMessage(R"({"type":"diagnostics/info"})"));
+  expect(reportAfterRecovery["processingFailureCount"].getWithDefault<int>(0) == 1 &&
+             reportAfterRecovery["lastProcessingFailure"].getWithDefault<std::string>({}) ==
+                 report["lastProcessingFailure"].getWithDefault<std::string>({}),
+         "the diagnostics report retains the last failure through recovery");
 
   // A control thread holding the guard across a run of blocks is not a failure:
   // the audio callback never waits on it, so the blocks stay wet and silent.
@@ -5389,10 +5407,10 @@ void testNotReadyPluginUpdateWaitsForTheInFlightBlock() {
 
 // Resetting the scheduler and the output transition is not covered by the
 // processing gate: a block reaches both before it reaches the engine. While a
-// control thread owns that timeline the block must leave the buffers alone,
-// and it must still advertise itself through the epoch so the owner can wait
-// it out.
-void testOwnedAudioTimelineLeavesTheBlockUntouched() {
+// control thread owns that timeline the block must leave the scheduler alone,
+// output silence, and still advertise itself through the epoch so the owner
+// can wait it out.
+void testOwnedAudioTimelineMutesWithoutChangingAutomation() {
   auto processor = std::make_unique<EffeTuneProcessor>();
   expect(processor->initialize(nullptr) == kResultOk,
          "initialize the owned-timeline test");
@@ -5457,14 +5475,13 @@ void testOwnedAudioTimelineLeavesTheBlockUntouched() {
   data.inputParameterChanges = &ignored;
   PluginProcessorTestAccess::setControlOwnsAudioTimeline(*processor, true);
   const auto epochBefore = PluginProcessorTestAccess::blockEpoch(*processor);
-  outputLeft.fill(0.0f);
-  outputRight.fill(0.0f);
+  outputLeft.fill(2.0f);
+  outputRight.fill(2.0f);
   expect(processor->process(data) == kResultOk,
          "process a block while the control thread owns the timeline");
-  for (const auto sample : outputLeft) {
-    expect(std::abs(sample - 1.0f) < 1.0e-6f,
-           "an owned timeline passes the input through untouched");
-  }
+  expect(outputLeft == std::array<float, 64>{} &&
+             outputRight == std::array<float, 64>{} && output.silenceFlags == 3u,
+         "an owned timeline outputs silence on both channels");
   expect(std::abs(PluginProcessorTestAccess::playedAutomationValue(*processor, *slot) -
                   played) < 1.0e-9,
          "an owned timeline leaves the scheduler alone");
@@ -6598,7 +6615,7 @@ void testGateClosesInsideTheControlLock() {
 // operation, not a DSP that cannot produce a processed signal, so none of the
 // three routes may raise a user-facing diagnostic -- otherwise every edit
 // during playback reports "The DSP was not ready" in the status line.
-void testTopologyEditsDuringPlaybackRaiseNoDiagnostic() {
+void testTopologyEditsDuringPlaybackMuteWithoutDiagnostic() {
   auto processor = std::make_unique<EffeTuneProcessor>();
   expect(processor->initialize(nullptr) == kResultOk,
          "initialize the topology-diagnostic test");
@@ -6676,6 +6693,22 @@ void testTopologyEditsDuringPlaybackRaiseNoDiagnostic() {
 
   const auto failuresBefore =
       PluginProcessorTestAccess::processFailureSequence(*processor);
+  rig.outputLeft.fill(2.0f);
+  rig.outputRight.fill(2.0f);
+  expect(PluginProcessorTestAccess::processDuringEngineMutation(*processor, rig.data) ==
+             kResultOk,
+         "process a block while a topology edit owns the engine");
+  expect(rig.outputLeft == std::array<float, 64>{} &&
+             rig.outputRight == std::array<float, 64>{} && rig.output.silenceFlags == 3u,
+         "the topology edit outputs silence on both channels");
+  expect(processor->process(rig.data) == kResultOk && rig.output.silenceFlags == 0u,
+         "resume rendering once the topology edit releases the engine");
+  for (std::size_t frame = 0; frame < rig.outputLeft.size(); ++frame) {
+    expect(std::abs(rig.outputLeft[frame] - 1.25f) < 1.0e-6f &&
+               std::abs(rig.outputRight[frame] - 1.25f) < 1.0e-6f,
+           "the first resumed block is fully processed");
+  }
+
   // Decoding a topology message allocates, and the Debug allocation guard is a
   // process-wide depth counter rather than a per-thread one, so an editor
   // thread would abort on a block that happens to be inside the engine. The
@@ -12014,6 +12047,7 @@ void testInstrumentBusAndDefaultPipeline() {
              midiEvents[3][1].getInt64() == 0x7f3c90 &&
              std::abs(midiEvents[3][0].getFloat64() - 17.0 / 48000.0) < 1e-9 &&
              std::abs(hostTransport["ppqPosition"].getFloat64() - (4.0 + 128.0 / 48000.0)) < 1e-9 &&
+             hostTransport["midiTimeSeconds"].getFloat64() == telemetry["midiPosition"].getFloat64() &&
              hostTransport["timeSignatureNumerator"].getInt64() == 3,
          "Visualizer MIDI captures bank, program and note order, timing and host tempo without a loaded bank");
   expect(processor->setActive(false) == kResultOk && processor->terminate() == kResultOk,
@@ -12122,7 +12156,7 @@ int main() {
     testOwnedRuntimeImageKeepsItsDirtyFlagsThroughAFailedBlock();
     testAssetStatePollLeavesTheDspRunning();
     testNotReadyPluginUpdateWaitsForTheInFlightBlock();
-    testOwnedAudioTimelineLeavesTheBlockUntouched();
+    testOwnedAudioTimelineMutesWithoutChangingAutomation();
     testNamedAutomationEditSurvivesAnUndrainedPublish();
     testNamedAutomationEditSurvivesAConcurrentDrain();
     testRefusedPluginUpdateLeavesTheStateDocumentUnchanged();
@@ -12132,7 +12166,7 @@ int main() {
     testFailedPluginRebuildKeepsProcessing();
     testFailedBulkRebuildsPreserveTheWholePlayableGeneration();
     testGateClosesInsideTheControlLock();
-    testTopologyEditsDuringPlaybackRaiseNoDiagnostic();
+    testTopologyEditsDuringPlaybackMuteWithoutDiagnostic();
     testPendingWorkIsServicedWhenTheAudioCallbackQuiesces();
     testDelayBearingEditsWithAStoppedTransportKeepEveryBlockWet();
     testBackupChooserReentrantCancellation();

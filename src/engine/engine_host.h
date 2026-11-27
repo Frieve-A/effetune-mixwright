@@ -141,7 +141,8 @@ public:
     invalidProcessChunk,
     midiEventsRejected,
     sampleAssetUnavailable,
-    engineProcessRejected
+    engineProcessRejected,
+    effectAssetUnavailable
   };
 
   struct ProcessFailureDiagnostic {
@@ -360,13 +361,20 @@ private:
     bool metronomeClick = false;
     et_instance analysisSource = 0;
     et_instance pendingAnalysisSource = 0;
+    std::uint32_t renderChannels = 0;
+    std::uint32_t tap = 0;
+    std::vector<float> packedImage;
+    std::vector<std::uint8_t> byteImage;
+    bool imageValid = true;
   };
 
   void discoverKernels();
   [[nodiscard]] bool stageFloatsUnlocked(InstanceEntry &entry,
                                         std::span<const float> packed,
                                         std::uint32_t paramsHash) noexcept;
-  void clearInstancesUnlocked(std::span<const std::uint32_t> retain = {}) noexcept;
+  struct RetiredInstances;
+  void clearInstancesUnlocked(std::span<const std::uint32_t> retain = {},
+                              RetiredInstances *retired = nullptr) noexcept;
   [[nodiscard]] bool applyCommandUnlocked(const AudioCommand &command,
                                           bool *pipelinePlanDirty = nullptr) noexcept;
   void storeActiveDescriptorUnlocked(const std::uint8_t *descriptor,
@@ -379,6 +387,8 @@ private:
                                               std::span<const std::uint8_t> parameterBytes) noexcept;
   [[nodiscard]] bool stageAssetUnlocked(RuntimeAsset &asset,
                                         std::string *error = nullptr);
+  [[nodiscard]] bool publishDescriptorUnlocked(std::span<const std::uint8_t> descriptor,
+                                               bool preserveRouting, std::string *error);
   [[nodiscard]] bool descriptorPreservesSamplePlayerWidths(const std::uint8_t *descriptor) const noexcept;
   [[nodiscard]] std::uint32_t remainingAssetBudgetUnlocked(std::uint64_t key,
                                                           std::uint32_t budget) const noexcept;
@@ -431,6 +441,8 @@ private:
   struct AssetEntry {
     RuntimeAsset asset;
     std::uint32_t budget = kAggregateAssetBudgetBytes;
+    bool hasPreparer = false;
+    bool replayFailed = false;
     std::atomic<std::uint32_t> state{
         static_cast<std::uint32_t>(ET_ASSET_STATE_NONE)};
     std::atomic<std::uint64_t> requestRevision{0};

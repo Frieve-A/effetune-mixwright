@@ -15,6 +15,7 @@ namespace effetune::vst::plugin {
 choosePresetToSave(std::string_view defaultName);
 [[nodiscard]] std::optional<std::filesystem::path>
 chooseBackupToSave(std::string_view defaultName);
+[[nodiscard]] std::optional<std::filesystem::path> chooseDiagnosticsToSave(std::string *error);
 [[nodiscard]] std::string presetPathToUtf8(const std::filesystem::path &path);
 [[nodiscard]] std::filesystem::path presetPathFromUtf8(std::string_view path);
 [[nodiscard]] bool readPresetExchangeFile(const std::filesystem::path &path,

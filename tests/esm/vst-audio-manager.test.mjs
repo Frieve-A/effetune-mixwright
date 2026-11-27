@@ -194,27 +194,89 @@ function spectrumFrame(mode = 'after', id = 7, amplitude = .5) {
     bufferPosition: 0, sampleRate: 48000 };
 }
 
-test('the host MIDI presentation exposes held notes, event rows and the DAW beat across loss', () => {
+function createMidiTelemetryManager() {
   const start = source.indexOf('  applyNativeMidiInput(');
   const end = source.indexOf('  hasSfzSampleStreaming()', start);
-  const context = { MidiInputState, getMidiEventList };
-  vm.runInNewContext(`this.Manager = class { ${source.slice(start, end)} };`, context);
+  const context = { MidiInputState, getMidiEventList, performance };
+  vm.runInNewContext(`this.Manager = class { ${nowPlayingMethods} ${source.slice(start, end)} };`, context);
   const manager = new context.Manager();
   manager.getCurrentPipeline = () => [];
-  manager.hostTransport = { tempoBpm: 120, ppqPosition: 8, playing: true };
+  return manager;
+}
+
+test('the host MIDI presentation exposes held notes, event rows and the DAW beat across loss', () => {
+  const manager = createMidiTelemetryManager();
+  manager.applyNativeHostTransport({ hostTransport: { available: true, projectTimeSamples: 191520,
+    sampleRate: 48000, discontinuityRevision: 1, midiTimeSeconds: 4, tempoBpm: 120, ppqPosition: 8, playing: true } });
   manager.applyNativeMidiInput({ midiGeneration: 1, midiPosition: 4, midiEvents: [[3.9, 0x643c90]] });
   const playing = manager.getLiveMidiPresentation();
   assert.equal(playing.live.channels[0].notes[0].pitch, 60);
   assert.equal(playing.eventRows[0].type, 'Note On');
   assert.equal(playing.eventRows[0].position, '3.900');
   assert.equal(playing.beatAt(3.9).quarter, 7.8);
-  manager.hostTransport = { tempoBpm: 120, ppqPosition: 8, playing: false };
+  manager.applyNativeHostTransport({ hostTransport: { available: true, projectTimeSamples: 192000,
+    sampleRate: 48000, discontinuityRevision: 2, midiTimeSeconds: 4.1, tempoBpm: 120, ppqPosition: 8, playing: false } });
   manager.applyNativeMidiInput({ midiGeneration: 2, midiPosition: 4.1, midiEvents: [], midiDroppedEvents: 1 });
   const stopped = manager.getLiveMidiPresentation();
   assert.equal(stopped.live.channels[0].notes.length, 0);
   assert.equal(stopped.eventRows.length, 0);
   assert.equal(stopped.paused, true);
   assert.equal(stopped.beatAt(4.2).quarter, 8);
+});
+
+test('audio-only telemetry exposes the DAW beat without switching to MIDI displays', () => {
+  const manager = createMidiTelemetryManager();
+  const poll = (midiPosition, hostTransport) => {
+    manager.applyNativeHostTransport({ hostTransport: { available: true, projectTimeSamples: 192000,
+      sampleRate: 48000, ...hostTransport } });
+    manager.applyNativeMidiInput({ midiGeneration: 1, midiPosition, midiEvents: [] });
+  };
+
+  poll(4, { midiTimeSeconds: 4, tempoBpm: 120, ppqPosition: 8.25, playing: true });
+  const playing = manager.getHostBeatPresentation();
+  assert.equal(playing.beat.quarter, 8.25);
+  assert.equal(playing.beatAt(3.875).quarter, 8);
+  assert.equal(manager.getLiveMidiPresentation(), null);
+
+  poll(4.5, { midiTimeSeconds: 4.5, tempoBpm: 90, ppqPosition: 9.25, playing: false });
+  const paused = manager.getHostBeatPresentation();
+  assert.equal(paused.clockSource, playing.clockSource);
+  assert.equal(paused.playing, false);
+  assert.equal(paused.beat.bpm, 90);
+  assert.equal(paused.beatAt(5).quarter, 9.25);
+  assert.equal(paused.beatAt(4.25).quarter, 8.75);
+
+  poll(5, { tempoBpm: 90, ppqPosition: 9.25, playing: true });
+  assert.equal(manager.getHostBeatPresentation(), null);
+  assert.equal(paused.beatAt(5).quarter, 9.25);
+  poll(5.5, { midiTimeSeconds: 5.5, tempoBpm: 90, ppqPosition: 10, playing: true });
+  assert.notEqual(manager.getHostBeatPresentation().clockSource, paused.clockSource);
+});
+
+test('the DAW beat keeps its paired transport time when the MIDI packet is ahead', () => {
+  const manager = createMidiTelemetryManager();
+  const transport = { available: true, projectTimeSamples: 191520, sampleRate: 48000,
+    discontinuityRevision: 1, midiTimeSeconds: 4, tempoBpm: 120, ppqPosition: 8, playing: true };
+  const poll = ({ midiPosition, ...snapshot }, midiEvents = []) => {
+    manager.applyNativeHostTransport(snapshot);
+    manager.applyNativeMidiInput({ midiGeneration: 1, midiPosition, midiEvents });
+    return manager.getLiveMidiPresentation();
+  };
+
+  const first = poll({ hostTransport: transport, midiPosition: 4.125 }, [[4.0625, 0x643c90]]);
+  assert.equal(first.position, 4.125);
+  assert.equal(first.eventRows[0].position, '4.063');
+  assert.equal(first.beatAt(4).quarter, 8);
+  assert.equal(first.beat.quarter, 8.25);
+
+  const raced = poll({ midiPosition: 4.25 });
+  assert.equal(raced.beat.quarter, 8.5);
+
+  const changed = poll({ hostTransport: { ...transport, projectTimeSamples: 197520,
+    midiTimeSeconds: 4.125, tempoBpm: 60, ppqPosition: 8.25 }, midiPosition: 4.375 });
+  assert.equal(changed.beatAt(4.0625).quarter, 8.125);
+  assert.equal(changed.beatAt(4.25).quarter, 8.375);
+  assert.equal(changed.beat.quarter, 8.5);
 });
 
 test('streamed instruments pin every sample page before commit and cancel rejected transfers', async () => {

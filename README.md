@@ -20,10 +20,14 @@ and audio inputs. It can also receive MIDI when the host routes MIDI to effects.
 
 Live DAW MIDI can drive the Visualizer's Notes, Drums, Guitar, MIDI Mixer, and
 MIDI Event List. When the host supplies tempo and musical position, the
-Visualizer's Rhythm Analyzer can use that beat grid. The DAW project stores
+Rhythm Analyzer effect and Visualizer beat timing can use the DAW beat grid.
+The DAW project stores
 each SoundFont Player channel's program and its current volume, pan, expression,
 reverb and chorus, including changes received over MIDI. Mixwright restores
 these values after the instrument loads. Mute and solo are session controls.
+
+Open **Settings → Diagnostic Information** to preview or save Mixwright's
+audio settings, latency, CPU usage, and most recent processing failure.
 
 ## Requirements
 
@@ -32,7 +36,7 @@ these values after the instrument loads. Mute and solo are session controls.
 - Windows: Visual Studio 2022 Build Tools with the **Desktop development with C++** workload, plus the WebView2 Runtime
 - macOS: A current version of Xcode and its Command Line Tools
 
-Release builds for Windows enable AVX2 and FMA in the resampler by default. On systems without AVX2 support, configure the project with `-DEFFETUNE_ENABLE_AVX2=OFF` to select the SSE2 implementation instead.
+Windows x64 Release builds use AVX2 and FMA for the native DSP and resampler. For CPUs without AVX2 or FMA, build with `-DEFFETUNE_ENABLE_AVX2=OFF` to use baseline x64 DSP and the SSE2 resampler.
 
 ## Clone and Build
 
@@ -87,12 +91,17 @@ Visualizer supports Custom Analog Meter detectors and dials, plus per-item
 **Edge Fade** masks. Counter items and the Counter Gallery presets display the
 host's project time, including stopped positions, seeks, and loops. They use the
 host sample rate regardless of oversampling; clicking a Counter does not reset
-it. Negative project positions display as zero. A host that supplies no process
+it. The displayed position is compensated for the plug-in's processing latency
+(the currently audible position), so it reads slightly behind raw project time
+when the pipeline has latency. Negative project positions, and positions inside
+the first latency interval, display as zero. A host that supplies no process
 context displays zero until it provides a position.
 The desktop Browser and Video playback remain outside the VST interface.
-The add-item menu omits Lyrics, Video, Playback Control, Seek Bar, and Track
-Information, and the bundled presets omit Lyric Stage. Lyrics items in existing or imported layouts and user presets remain
-editable; live player lyrics are unavailable because audio comes from the DAW.
+The add-item menu omits Video, Playback Control, Seek Bar, and Track
+Information. Lyrics items and the bundled Lyric Stage preset are available; the
+host supplies the lyrics through the `EffeTune.NowPlayingLyrics` message
+described in [docs/host-lyrics.md](docs/host-lyrics.md). Without host-supplied
+lyrics, a Lyrics item stays empty.
 Saved or imported Video items retain their layout data, with playback unavailable.
 Imported Playback Control, Seek Bar, and Track Information items also retain their layout data.
 Effect parameter locks and collapsed panels are saved with the host's plug-in

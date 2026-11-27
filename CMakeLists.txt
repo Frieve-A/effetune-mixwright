@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(EffeTunePlugin VERSION 0.19.0 LANGUAGES C CXX)
+project(EffeTunePlugin VERSION 0.20.0 LANGUAGES C CXX)
 
 # CMake 4.1.0-rc1 can decode the Japanese MSVC /showIncludes prefix as
 # mojibake, which leaves Ninja with no header dependencies. Repair only that
@@ -33,7 +33,7 @@ add_compile_definitions($<$<CONFIG:Release>:NDEBUG>)
 option(EFFETUNE_BUILD_PLUGIN "Build the VST3 plug-in" ON)
 option(EFFETUNE_BUILD_TESTS "Build EffeTune VST unit tests" ON)
 option(EFFETUNE_BUILD_TOOLS "Build EffeTune VST command-line tools" ON)
-option(EFFETUNE_ENABLE_AVX2 "Use AVX2/FMA for the Windows x64 resampler" ON)
+option(EFFETUNE_ENABLE_AVX2 "Use AVX2/FMA for the Windows x64 DSP and resampler" ON)
 option(EFFETUNE_AUTOMATION_HOST_GATE_FIXTURE
   "Build the non-shipping automation registration host-gate fixture" OFF)
 
@@ -67,7 +67,18 @@ if(MSVC)
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/EHsc>)
 endif()
 
+set(effetune_windows_avx2 OFF)
+if(WIN32 AND MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64"
+   AND EFFETUNE_ENABLE_AVX2)
+  set(effetune_windows_avx2 ON)
+endif()
+
 add_subdirectory("${EFFETUNE_UPSTREAM_SOURCE_DIR}/dsp" external/effetune/dsp)
+if(effetune_windows_avx2)
+  # Keep the upstream FFT backend default: its SIMD schedule can increase peak IR callback work.
+  target_compile_options(effetune_dsp_core PRIVATE /arch:AVX2)
+  target_compile_options(pffft PRIVATE /arch:AVX2)
+endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/CMakeLists.txt")
   add_subdirectory(src)

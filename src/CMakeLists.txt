@@ -61,7 +61,7 @@ endif()
 
 if(MSVC)
   target_compile_options(effetune_engine PRIVATE /W4 /WX /utf-8)
-  if(EFFETUNE_ENABLE_AVX2)
+  if(effetune_windows_avx2)
     target_compile_options(effetune_engine PRIVATE /arch:AVX2)
   endif()
 else()

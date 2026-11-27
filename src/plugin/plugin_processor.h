@@ -189,7 +189,7 @@ private:
   void appendLyricsSnapshot(choc::value::Value &result,
                             std::optional<std::uint64_t> knownRevision);
   void publishHostTransport(const Steinberg::Vst::ProcessContext *context,
-                            Steinberg::int32 frames) noexcept;
+                            Steinberg::int32 frames, bool midiClockAdvanced) noexcept;
   void publishMidiTelemetry(std::span<const et_midi_event> events,
                             const Steinberg::Vst::ProcessData &data, bool rebase,
                             std::uint64_t dropped) noexcept;
@@ -234,8 +234,9 @@ private:
   [[nodiscard]] bool applyPreparedLatencyUpdate() noexcept;
   void discardPendingLatencyUpdate() noexcept;
   void serviceAssetUpdateBoundary() noexcept;
-  [[nodiscard]] bool replaceSfzAsset(RuntimeAsset asset, bool clear,
-                                      std::uint64_t stateEpoch, std::uint64_t requestRevision, std::string &error);
+  [[nodiscard]] bool replacePreparedAsset(RuntimeAsset asset, bool clear,
+                                          std::uint64_t stateEpoch, std::uint64_t requestRevision,
+                                          std::string &error);
   // How long the rendered-block counter has to stand still before the transport
   // counts as stopped. It has to outlast one host block, and the host already
   // told us how long that is through setupProcessing().
@@ -400,6 +401,7 @@ private:
   void appendActiveAutomationSnapshot(choc::value::Value &result);
   void appendExecutionStates(choc::value::Value &result);
   void appendCircuitFaults(choc::value::Value &result);
+  [[nodiscard]] const char *processTransactionFailureMessage() const noexcept;
   void appendDeferredDiagnostics(choc::value::Value &result);
   void recordProcessTransactionFailure(ProcessTransactionError error) noexcept;
   // Refreshing the compensation plan or the reported latency is recurring
@@ -744,6 +746,7 @@ private:
   std::atomic<std::int64_t> transportProjectTimeSamples_{0};
   std::atomic<double> transportTempo_{0.0};
   std::atomic<double> transportPpq_{0.0};
+  std::atomic<double> transportMidiTimeSeconds_{0.0};
   std::atomic<double> transportBarStart_{0.0};
   std::atomic<Steinberg::int32> transportNumerator_{0};
   std::atomic<Steinberg::int32> transportDenominator_{0};
@@ -790,6 +793,7 @@ private:
   std::uint64_t consumedControllerWriteHandoffGeneration_ = 0;
   std::atomic_bool controllerWritePending_{false};
   std::uint64_t drainedProcessTransactionFailureSequence_ = 0;
+  std::uint64_t drainedEffectAssetFailureSequence_ = 0;
   std::atomic<ProcessTransactionError> lastProcessTransactionError_{
       ProcessTransactionError::none};
   std::atomic_bool processTransactionFailureBurstActive_{false};

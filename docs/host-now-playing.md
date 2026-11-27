@@ -105,15 +105,21 @@ be open when the host sends either update.
 
 The plug-in caches the latest accepted snapshot and exposes it through the
 existing `host/getInfo` startup and `telemetry/read` polling routes. Requests
-carry the last `nowPlayingRevision` seen (zero for a fresh editor). Responses
-always include `nowPlayingRevision`, and include `nowPlaying` only when the
-revision differs. An empty snapshot is `null`; otherwise it contains
+that consume the snapshot carry the last `nowPlayingRevision` seen (zero for a
+fresh editor). Responses always include `nowPlayingRevision`, and include
+`nowPlaying` only when the request carried `nowPlayingRevision` and it differs
+from the current revision. A request without the field receives the revision
+only. An empty snapshot is `null`; otherwise it contains
 `title`, `album`, `artist`, and an `artwork` array containing `{src: dataURL}`
 when artwork exists. Equal revisions omit the image payload. Reading a
 snapshot does not consume it, so new editors can replay the cached value.
 
 These JSON fields belong to the internal UI bridge. Hosts only implement the
 VST3 message contract above.
+
+To also supply lyrics for the playing media, see
+[Host-supplied lyrics](host-lyrics.md). Lyrics are an independent snapshot with
+their own message ID.
 
 VST3 API references: [IConnectionPoint](https://steinbergmedia.github.io/vst3_doc/vstinterfaces/classSteinberg_1_1Vst_1_1IConnectionPoint.html),
 [IAttributeList](https://steinbergmedia.github.io/vst3_doc/vstinterfaces/classSteinberg_1_1Vst_1_1IAttributeList.html).

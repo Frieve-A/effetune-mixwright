@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -373,6 +374,30 @@ void testLiveLatencyHandoffForParallelAndBusMerges() {
                  magnitudes[0] > 0.2f && magnitudes[1] > 0.2f,
              "parallel and bus-merge impulses match the applied latency");
     }
+    // The L impulse leaves its 48-frame limiter and enters the compensation
+    // delay in the first 64 frames. Reorder independent branches mid-flight.
+    left.fill(0);
+    right.fill(0);
+    left[0] = right[0] = 0.25f;
+    expect(render(), "enqueue an impulse before a compatible routing edit");
+    std::swap(pipeline.plugins[0], pipeline.plugins[1]);
+    if (useBus) {
+      AudioCommand descriptor;
+      std::uint64_t applied = 0;
+      expect(engine.makeDescriptorCommand(pipeline, runtimes, descriptor, &error) &&
+                 engine.applyDescriptorCommand(descriptor, applied, &error),
+             "publish a compatible queued bus routing edit");
+    } else {
+      expect(engine.updateDescriptor(pipeline, &error), "publish a compatible channel routing edit");
+    }
+    for (unsigned block = 1; block <= 2; ++block) {
+      left.fill(0);
+      right.fill(0);
+      expect(render(), "render across the routing edit");
+    }
+    expect(std::abs(left[16]) > 0.2f && std::abs(right[16]) > 0.2f,
+           "both in-flight impulses emerge at frame 144 after reordering");
+    std::swap(pipeline.plugins[0], pipeline.plugins[1]);
     expect(engine.capturePipelineLatencyUpdate(), "capture before topology replacement");
     std::uint32_t planned = 0;
     expect(engine.preparePipelineLatencyUpdate(planned), "prepare before topology replacement");
@@ -383,6 +408,80 @@ void testLiveLatencyHandoffForParallelAndBusMerges() {
            "a topology replacement rejects the stale plan without changing applied latency");
     engine.discardPipelineLatencyUpdate();
   }
+}
+
+void testStructuralRebuildPreservesConvolutionAndCompensation() {
+  EngineHost engine;
+  std::string error;
+  const auto prepare = [&](double rate) {
+    return engine.prepare(rate, 2, 32, EngineHost::kDefaultTelemetryBytes, &error);
+  };
+  expect(prepare(48000), "prepare convolution rebuild test");
+  auto reverb = makeNode(1, "IRReverbPlugin", "L");
+  RuntimePlugin ir;
+  ir.type = reverb.name;
+  ir.logicalId = reverb.id;
+  ir.paramsHash = engine.kernels().at(ir.type).paramsHash;
+  ir.packedParameters = {0, 1, 1, 0, 1, -96, 0};
+  PipelineState pipeline;
+  pipeline.plugins = {reverb};
+  expect(engine.rebuild(pipeline, {ir}, &error), "build the initial IR route");
+
+  RuntimeAsset asset;
+  asset.logicalId = ir.logicalId;
+  asset.formatTag = ET_ASSET_F32_MULTICH;
+  asset.channels = asset.topology = asset.processingChannels = asset.rateDivider = 1;
+  asset.frames = 600;
+  asset.headBlock = 128;
+  asset.footprintBytes = 4 * 1024 * 1024;
+  const std::array<std::uint32_t, 8> header{0x31415445u, 1, asset.frames, 48000, 1};
+  constexpr float coefficient = 1.0f;
+  asset.payload.resize(sizeof(header) + asset.frames * sizeof(float));
+  std::memcpy(asset.payload.data(), header.data(), sizeof(header));
+  std::memcpy(asset.payload.data() + sizeof(header), &coefficient, sizeof(coefficient));
+  std::uint64_t revision = 0;
+  expect(engine.setAsset(asset, &error) && engine.refreshPipelinePlan(revision, &error) &&
+             engine.pipelineLatency() == 128, "activate the delayed IR and align its dry sibling");
+  std::array<float, 32> left{}, right{};
+  float *channels[]{left.data(), right.data()};
+  const auto render = [&](float impulse) {
+    left.fill(0);
+    right.fill(0);
+    left[0] = right[0] = impulse;
+    expect(engine.tryProcessBlock(channels, 2, 32, 0, false), "render through structural edit");
+  };
+  for (int i = 0; i < 64; ++i) render(0);
+  render(0.5f);
+  pipeline.plugins.push_back(makeNode(2, "VolumePlugin", "L"));
+  RuntimePlugin volume;
+  volume.logicalId = 2;
+  volume.type = "VolumePlugin";
+  volume.paramsHash = engine.kernels().at(volume.type).paramsHash;
+  volume.packedParameters = {0};
+  expect(engine.rebuild(pipeline, {ir, volume}, &error), "add a unity gain after the IR");
+  render(0);
+  pipeline.plugins.pop_back();
+  expect(engine.rebuild(pipeline, {ir}, &error), "remove the unity gain before the impulse emerges");
+  for (int i = 0; i < 3; ++i) render(0);
+  expect(std::abs(left[0] - 0.5f) < 0.001f && std::abs(right[0] - 0.5f) < 0.001f,
+         "the resident IR and the sibling delay both preserve frame 128 through insertion and removal");
+
+  expect(prepare(44100) && engine.rebuild(pipeline, {ir}, &error) &&
+             engine.assetState(1, 0) == ET_ASSET_STATE_ERROR &&
+             engine.processFailureDiagnostic().error == EngineHost::ProcessError::effectAssetUnavailable,
+         "an incompatible rate publishes the failed cached effect replay");
+  const auto failedReplay = engine.processFailureDiagnostic().sequence;
+  volume.logicalId = ir.logicalId;
+  PipelineState alternate;
+  alternate.plugins = {makeNode(volume.logicalId, volume.type, "L")};
+  expect(engine.rebuild(alternate, {volume}, &error) && engine.assetState(1, 0) == ET_ASSET_STATE_NONE &&
+             engine.processFailureDiagnostic().sequence == failedReplay,
+         "an alternate effect sharing the logical ID has no IR slot to restore");
+  expect(prepare(48000) && engine.rebuild(pipeline, {ir}, &error) &&
+             engine.assetState(1, 0) == ET_ASSET_STATE_PREPARING && engine.pipelineLatency() == 128,
+         "returning to the original rate reinstalls the retained asset");
+  for (int i = 0; i < 64 && engine.assetState(1, 0) == ET_ASSET_STATE_PREPARING; ++i) render(0);
+  expect(engine.assetState(1, 0) == ET_ASSET_STATE_ACTIVE, "the restored IR becomes active");
 }
 
 } // namespace
@@ -397,6 +496,7 @@ int main() {
     testFailureCounters();
     testChannelAwarePipelineLatencyRouting();
     testLiveLatencyHandoffForParallelAndBusMerges();
+    testStructuralRebuildPreservesConvolutionAndCompensation();
     std::cout << "EffeTune engine batch tests passed\n";
     return 0;
   } catch (const std::exception &exception) {

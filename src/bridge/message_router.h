@@ -13,6 +13,7 @@ namespace effetune::vst {
 
 enum class UiAction {
   hostInfo,
+  diagnosticsInfo,
   sfzLibrary,
   frequencyPreview,
   resetPluginState,
@@ -42,6 +43,7 @@ enum class UiAction {
   storageWriteFile,
   loadConfig,
   saveConfig,
+  exportDiagnostics,
   beginBackupExport,
   appendBackupExport,
   commitBackupExport,
