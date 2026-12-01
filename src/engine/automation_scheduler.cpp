@@ -80,6 +80,7 @@ struct AutomationScheduler::Impl {
   struct Point {
     std::int32_t offset = 0;
     double value = 0.0;
+    bool rampTo = false;
   };
 
   struct Slot {
@@ -105,6 +106,7 @@ struct AutomationScheduler::Impl {
     std::int64_t carryAbsolute = 0;
     double carryValue = 0.0;
     std::uint32_t pointCount = 0;
+    std::uint32_t stepCursor = 0;
     std::int32_t lastAcceptedOffset = -1;
     bool hasLatestInput = false;
     double latestInput = 0.0;
@@ -136,6 +138,7 @@ struct AutomationScheduler::Impl {
   AutomationBlockContext block{};
   std::uint32_t cursor = 0;
   std::int64_t firstGrid = 0;
+  std::uint32_t nextImmediateOffset = 0;
   Slot *intakeSlot = nullptr;
   bool intakeUnknown = false;
   std::atomic_bool prepared{false};
@@ -358,14 +361,44 @@ struct AutomationScheduler::Impl {
 
   void applyBoundary(const std::uint32_t offset) noexcept {
     changeCount = 0;
+    nextImmediateOffset = block.frames;
     const auto absolute = saturatingAdd(block.absoluteStart, offset);
+    const bool immediate = block.timing == HostAutomationTiming::immediate;
     for (std::uint32_t active = 0; active < activeCount; ++active) {
       const auto index = static_cast<std::uint32_t>(activeIndices[active]);
       auto &slot = slots[index];
       const auto wasDirty = offset == 0 && slot.dirty;
       bool hasBoundaryValue = false;
       double boundaryValue = slot.current;
-      if (quantum != 0 && absolute % static_cast<std::int64_t>(quantum) == 0) {
+      if (immediate) {
+        if (slot.carryValid && slot.carryAbsolute <= absolute) {
+          boundaryValue = slot.carryValue;
+          hasBoundaryValue = true;
+        }
+        while (slot.stepCursor < slot.pointCount) {
+          const auto &point = slot.points[slot.stepCursor];
+          const auto pointOffset = static_cast<std::uint32_t>(point.offset);
+          if (pointOffset > offset) {
+            nextImmediateOffset = std::min(nextImmediateOffset, pointOffset);
+            if (point.rampTo && slot.stepCursor > 0 && quantum != 0) {
+              const auto &start = slot.points[slot.stepCursor - 1];
+              if (absolute % quantum == 0) {
+                const double fraction = static_cast<double>(offset - start.offset) /
+                                        (point.offset - start.offset);
+                boundaryValue = std::lerp(start.value, point.value, fraction);
+                hasBoundaryValue = true;
+              }
+              const auto distance = ceilToQuantum(saturatingAdd(absolute, 1), quantum) - absolute;
+              if (distance > 0 && distance < pointOffset - offset)
+                nextImmediateOffset = std::min(nextImmediateOffset, offset + static_cast<std::uint32_t>(distance));
+            }
+            break;
+          }
+          boundaryValue = point.value;
+          hasBoundaryValue = true;
+          ++slot.stepCursor;
+        }
+      } else if (quantum != 0 && absolute % static_cast<std::int64_t>(quantum) == 0) {
         if (slot.mode == AutomationMode::continuous &&
             (slot.pointCount != 0 ||
              (slot.carryValid && slot.carryAbsolute == absolute))) {
@@ -392,6 +425,9 @@ struct AutomationScheduler::Impl {
   }
 
   [[nodiscard]] std::uint32_t nextBoundaryAfter(const std::uint32_t offset) const noexcept {
+    if (block.timing == HostAutomationTiming::immediate) {
+      return nextImmediateOffset;
+    }
     if (quantum == 0 || !scheduledWork) {
       return block.frames;
     }
@@ -535,6 +571,7 @@ void AutomationScheduler::beginBlock(const AutomationBlockContext &context) noex
   for (std::uint32_t active = 0; active < impl_->activeCount; ++active) {
     auto &slot = impl_->slots[impl_->activeIndices[active]];
     slot.pointCount = 0;
+    slot.stepCursor = 0;
     slot.lastAcceptedOffset = -1;
     slot.hasLatestInput = false;
     slot.blockStart = slot.current;
@@ -555,7 +592,7 @@ void AutomationScheduler::beginQueue(const std::uint32_t parameterId) noexcept {
 }
 
 void AutomationScheduler::pushPoint(const std::int32_t sampleOffset,
-                                    const double normalized) noexcept {
+                                    const double normalized, const bool rampTo) noexcept {
   if (!impl_->blockOpen || impl_->intakeFinished || impl_->intakeUnknown ||
       impl_->intakeSlot == nullptr) {
     return;
@@ -578,9 +615,9 @@ void AutomationScheduler::pushPoint(const std::int32_t sampleOffset,
   slot.hasLatestInput = true;
   slot.latestInput = normalized;
   if (slot.pointCount < slot.points.size()) {
-    slot.points[slot.pointCount++] = {sampleOffset, normalized};
+    slot.points[slot.pointCount++] = {sampleOffset, normalized, rampTo};
   } else {
-    slot.points.back() = {sampleOffset, normalized};
+    slot.points.back() = {sampleOffset, normalized, rampTo};
     increment(impl_->diagnostics.pointOverflows);
   }
   impl_->scheduledWork = true;
@@ -613,12 +650,14 @@ void AutomationScheduler::finishIntake() noexcept {
       }
       continue;
     }
+    // A new immediate point at the block end becomes carry only after the
+    // block renders. Until then, carry belongs to the block's first sample.
+    if (impl_->block.timing == HostAutomationTiming::immediate) continue;
     const auto lastAbsolute = saturatingAdd(
         impl_->block.absoluteStart,
         static_cast<std::uint32_t>(slot.lastAcceptedOffset));
-    const auto boundary = impl_->quantum == 0
-                              ? impl_->block.absoluteStart
-                              : ceilToQuantum(lastAbsolute, impl_->quantum);
+    const auto boundary = impl_->quantum == 0 ? impl_->block.absoluteStart
+                                             : ceilToQuantum(lastAbsolute, impl_->quantum);
     const auto end =
         saturatingAdd(impl_->block.absoluteStart, impl_->block.frames);
     if (boundary >= end) {
@@ -653,9 +692,16 @@ void AutomationScheduler::completeBlock(const bool success) noexcept {
   if (!impl_->blockOpen) {
     return;
   }
+  const auto end = saturatingAdd(impl_->block.absoluteStart, impl_->block.frames);
   if (success) {
     for (std::uint32_t active = 0; active < impl_->activeCount; ++active) {
       auto &slot = impl_->slots[impl_->activeIndices[active]];
+      if (impl_->block.timing == HostAutomationTiming::immediate && slot.hasLatestInput &&
+          static_cast<std::uint32_t>(slot.lastAcceptedOffset) == impl_->block.frames) {
+        slot.carryValid = true;
+        slot.carryAbsolute = end;
+        slot.carryValue = slot.latestInput;
+      }
       if (slot.mode == AutomationMode::continuous && slot.hasLatestInput) {
         slot.previousPointValid = true;
         slot.previousPointAbsolute = saturatingAdd(
@@ -687,7 +733,7 @@ void AutomationScheduler::completeBlock(const bool success) noexcept {
       slot.dirty = true;
     }
   }
-  impl_->clock = saturatingAdd(impl_->block.absoluteStart, impl_->block.frames);
+  impl_->clock = end;
   impl_->blockOpen = false;
 }
 

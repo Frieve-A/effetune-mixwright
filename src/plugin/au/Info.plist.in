@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>${MACOSX_BUNDLE_EXECUTABLE_NAME}</string>
+  <key>CFBundleIdentifier</key><string>com.frieve.effetune.audiounit</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>${EFFETUNE_PLUGIN_PACKAGE_NAME}</string>
+  <key>CFBundlePackageType</key><string>BNDL</string>
+  <key>CFBundleShortVersionString</key><string>${PROJECT_VERSION}</string>
+  <key>CFBundleVersion</key><string>${PROJECT_VERSION}</string>
+  <key>AudioComponents</key>
+  <array>
+    <dict>
+      <key>type</key><string>aufx</string>
+      <key>subtype</key><string>Mxwr</string>
+      <key>manufacturer</key><string>Frve</string>
+      <key>name</key><string>Frieve: EffeTune Mixwright</string>
+      <key>description</key><string>Modular audio effect</string>
+      <key>factoryFunction</key><string>MixwrightAUFactory</string>
+      <key>version</key><integer>${au_version}</integer>
+    </dict>
+    <dict>
+      <key>type</key><string>aumf</string>
+      <key>subtype</key><string>Mxwr</string>
+      <key>manufacturer</key><string>Frve</string>
+      <key>name</key><string>Frieve: EffeTune Mixwright MIDI Effect</string>
+      <key>description</key><string>MIDI-controlled modular audio effect</string>
+      <key>factoryFunction</key><string>MixwrightAUFactory</string>
+      <key>version</key><integer>${au_version}</integer>
+    </dict>
+    <dict>
+      <key>type</key><string>aumu</string>
+      <key>subtype</key><string>Mxwi</string>
+      <key>manufacturer</key><string>Frve</string>
+      <key>name</key><string>Frieve: EffeTune Mixwright Instrument</string>
+      <key>description</key><string>Modular MIDI instrument</string>
+      <key>factoryFunction</key><string>MixwrightAUFactory</string>
+      <key>version</key><integer>${au_version}</integer>
+    </dict>
+  </array>
+</dict>
+</plist>

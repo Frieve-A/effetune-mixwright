@@ -12,12 +12,21 @@ inline constexpr std::uint32_t kBypassAutomationParameterId = 0u;
 inline constexpr std::uint32_t kFirstEffectAutomationParameterId = 0x00010000u;
 
 enum class AutomationMode : std::uint8_t { continuous, stepped };
+enum class HostAutomationTiming : std::uint8_t { interpolated, immediate };
+
+// AU queues distinguish the endpoint of a linear ramp from an immediate step.
+struct HostRampPoints {
+  virtual bool rampsTo(std::int32_t index) const noexcept = 0;
+protected:
+  ~HostRampPoints() = default;
+};
 
 struct AutomationBlockContext {
   std::int64_t absoluteStart = 0;
   std::uint32_t frames = 0;
   bool rebase = false;
   bool flushOnly = false;
+  HostAutomationTiming timing = HostAutomationTiming::interpolated;
 };
 
 struct AutomationValueChange {
@@ -82,7 +91,7 @@ public:
 
   void beginBlock(const AutomationBlockContext &context) noexcept;
   void beginQueue(std::uint32_t parameterId) noexcept;
-  void pushPoint(std::int32_t sampleOffset, double normalized) noexcept;
+  void pushPoint(std::int32_t sampleOffset, double normalized, bool rampTo = false) noexcept;
   void endQueue() noexcept;
   void finishIntake() noexcept;
 

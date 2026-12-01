@@ -4,7 +4,6 @@ set(effetune_plugin_sources
   automation_parameters.h
   external_url.cpp
   external_url.h
-  factory.cpp
   native_file_dialog.cpp
   native_file_dialog.h
   editor_size.h
@@ -19,7 +18,7 @@ set(effetune_plugin_sources
 
 smtg_add_vst3plugin(effetune_plugin
   PACKAGE_NAME "${EFFETUNE_PLUGIN_PACKAGE_NAME}"
-  SOURCES_LIST ${effetune_plugin_sources})
+  SOURCES_LIST factory.cpp ${effetune_plugin_sources})
 
 find_program(EFFETUNE_NODE_EXECUTABLE node REQUIRED)
 set(effetune_webview_assets "${CMAKE_BINARY_DIR}/webview-assets")
@@ -123,4 +122,8 @@ if(SMTG_MAC)
     MACOSX_BUNDLE_LONG_VERSION_STRING "${PROJECT_VERSION}"
     MACOSX_BUNDLE_INFO_STRING "${PROJECT_VERSION}"
     MACOSX_BUNDLE_COPYRIGHT "Copyright (c) 2026 Frieve.")
+  if(NOT EFFETUNE_AUTOMATION_HOST_GATE_FIXTURE)
+    add_subdirectory(au)
+    target_sources(effetune_au PRIVATE ${effetune_plugin_sources})
+  endif()
 endif()

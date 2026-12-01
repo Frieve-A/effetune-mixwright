@@ -108,7 +108,7 @@ p{margin:0;color:#d0d0d0}
 <body>
 <main>
 <h1>EffeTune Mixwright could not load its interface.</h1>
-<p>Reinstall the complete EffeTune Mixwright.vst3 bundle, then restart your DAW.</p>
+<p>Reinstall the complete EffeTune Mixwright plug-in bundle, then restart your DAW.</p>
 </main>
 </body>
 </html>)";

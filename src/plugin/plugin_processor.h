@@ -29,9 +29,7 @@
 #include <bitset>
 #include <chrono>
 #include <cstdint>
-#if defined(EFFETUNE_PROCESSOR_TEST_HOOKS)
 #include <functional>
-#endif
 #include <memory>
 #include <map>
 #include <mutex>
@@ -56,13 +54,22 @@ class EffeTuneProcessor final : public Steinberg::Vst::SingleComponentEffect,
                                 public Steinberg::Vst::IAutomationState,
                                 public Steinberg::Vst::IMidiMapping {
 public:
-  explicit EffeTuneProcessor(bool instrument = false);
+  explicit EffeTuneProcessor(bool instrument = false,
+                             HostAutomationTiming automationTiming = HostAutomationTiming::interpolated);
   ~EffeTuneProcessor() override;
 
   static Steinberg::FUnknown *createInstance(void *context);
   static Steinberg::FUnknown *createInstrument(void *context);
 
   Steinberg::tresult PLUGIN_API initialize(Steinberg::FUnknown *context) SMTG_OVERRIDE;
+  // A host adapter that owns the main-loop timer can initialize the native
+  // component on its caller and start/service the editor on the UI thread.
+  using EditorMessageHandler = std::function<std::string(std::string_view)>;
+  Steinberg::tresult initializeCore(Steinberg::FUnknown *context, EditorMessageHandler handler);
+  void startEditorRuntime();
+  void serviceControl();
+  Steinberg::tresult restoreState(Steinberg::IBStream *stream, bool reloadEditorNow);
+  void reloadEditor();
   Steinberg::tresult PLUGIN_API terminate() SMTG_OVERRIDE;
   Steinberg::tresult PLUGIN_API setActive(Steinberg::TBool state) SMTG_OVERRIDE;
   Steinberg::tresult PLUGIN_API setupProcessing(
@@ -76,6 +83,7 @@ public:
   Steinberg::tresult PLUGIN_API process(Steinberg::Vst::ProcessData &data) SMTG_OVERRIDE;
   Steinberg::tresult PLUGIN_API setState(Steinberg::IBStream *stream) SMTG_OVERRIDE;
   Steinberg::tresult PLUGIN_API getState(Steinberg::IBStream *stream) SMTG_OVERRIDE;
+  Steinberg::uint32 PLUGIN_API getTailSamples() SMTG_OVERRIDE;
   Steinberg::uint32 PLUGIN_API getLatencySamples() SMTG_OVERRIDE;
   Steinberg::IPlugView *PLUGIN_API createView(Steinberg::FIDString name) SMTG_OVERRIDE;
   Steinberg::tresult PLUGIN_API setAutomationState(Steinberg::int32 state) SMTG_OVERRIDE;
@@ -106,10 +114,22 @@ public:
   Steinberg::tresult PLUGIN_API setParamNormalized(
       Steinberg::Vst::ParamID tag,
       Steinberg::Vst::ParamValue value) SMTG_OVERRIDE;
+  // One wait-free decision for every host interface: an open manual gesture
+  // owns its parameter until release.
+  enum class HostInputDisposition { apply, suppress };
+  [[nodiscard]] HostInputDisposition
+  classifyHostInput(Steinberg::Vst::ParamID parameterId) const noexcept;
+  // A host adapter may defer its block-start controller write from the audio
+  // thread. The generation makes a subsequent render or gesture supersede it.
+  [[nodiscard]] std::uint32_t hostInputGeneration(Steinberg::Vst::ParamID id) const noexcept;
+  void applyDeferredHostParameter(Steinberg::Vst::ParamID id,
+                                  Steinberg::Vst::ParamValue displayValue,
+                                  std::optional<float> immediateValue, std::uint32_t generation);
   Steinberg::tresult PLUGIN_API notify(
       Steinberg::Vst::IMessage *message) SMTG_OVERRIDE;
 
-  [[nodiscard]] std::string handleUiMessage(std::string_view message);
+  [[nodiscard]] std::string handleUiMessage(std::string_view message,
+                                             const std::function<void()> &beforeUserInteraction = {});
   [[nodiscard]] bool attachEditor(void *owner, void *parent, std::int32_t width,
                                   std::int32_t height);
   void detachEditor(void *owner) noexcept;
@@ -129,6 +149,9 @@ public:
 
 private:
   friend class PluginProcessorTestAccess;
+
+  void retainStoppedHostValue(Steinberg::Vst::ParamID tag, Steinberg::Vst::ParamValue value,
+                              std::optional<std::uint32_t> expectedGeneration = {});
 
   // Defined below, once the touch bookkeeping it carries has been declared.
   // Every path that can retire an automation slot holds
@@ -466,20 +489,6 @@ private:
     return index != kNoHostGestureIndex &&
            hostGestureOpen_[index].load(std::memory_order_seq_cst);
   }
-  // What a block is allowed to do with one parameter's input queue.
-  enum class HostInputDisposition {
-    apply,
-    suppress,
-  };
-  // Answers what may be done with one value the host has stated for a
-  // gesture-capable parameter. A single wait-free load, so it allocates nothing
-  // and never blocks, and both interfaces a host can state a value through are
-  // answered by this one rule: the audio thread for an input queue, and
-  // setParamNormalized() for the editor-facing write. The rule is the whole of
-  // it -- the user's hand is on this control, or it is not. Once the hand is
-  // off, the very next thing the host states is applied, on that block.
-  [[nodiscard]] HostInputDisposition
-  classifyHostInput(Steinberg::Vst::ParamID parameterId) noexcept;
   // Withholds one value of an open gesture until the next process() boundary,
   // and reports whether it took it. Answers false for a gesture that holds
   // nothing back any more, which is every value after that boundary: the caller
@@ -586,6 +595,7 @@ private:
   ConfigStore configStore_;
   SfzLibrary sfzLibrary_{configStore_.path().parent_path() / "sfz-references.json"};
   const bool instrument_;
+  const HostAutomationTiming automationTiming_;
   static constexpr Steinberg::Vst::ParamID kFirstMidiParameterId = 0x20000u;
   // MIDI CC 0-127 plus VST's contiguous channel pressure, bend and program numbers.
   static constexpr Steinberg::Vst::ParamID kMidiControllersPerChannel =
@@ -902,6 +912,7 @@ private:
   std::atomic_bool latencyNotificationPending_{false};
   std::atomic<std::int64_t> latencyNotificationDeadlineTicks_{0};
   std::unique_ptr<ControlServiceTimer> controlServiceTimer_;
+  EditorMessageHandler editorMessageHandler_;
   // Which of the loaded plug-in instances a trace record came from, so a host
   // with several of them produces one readable log instead of an
   // unattributable interleaving. Zero, and read by nothing, while the trace is

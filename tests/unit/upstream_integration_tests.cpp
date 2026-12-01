@@ -1495,6 +1495,8 @@ void testPreparedSfzAssetsAndPreview() {
   expect(first && capture(*first) && EngineHost::prepareAssetUpdate(*first) && apply(*first),
          "SFZ snapshot and activation allocate nothing on engine owner");
   engine->finishAssetUpdate(*first); first.reset();
+  expect(engine->convolutionTailFrames() == 0,
+         "a prepared SFZ bank's packed word count does not add an impulse tail");
   const auto latency = engine->pipelineLatency();
   std::array<float, 128> left{}, right{}; float *channels[]{left.data(), right.data()};
   const auto preview = [&](float sampleShift) {

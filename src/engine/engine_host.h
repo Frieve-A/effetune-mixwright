@@ -301,6 +301,9 @@ public:
   [[nodiscard]] ProcessFailureDiagnostic processFailureDiagnostic() const noexcept;
 
   [[nodiscard]] std::uint32_t pipelineLatency() const;
+  [[nodiscard]] std::uint32_t convolutionTailFrames() const noexcept {
+    return convolutionTailFrames_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] bool refreshPipelinePlan(std::uint64_t &refreshedRevision,
                                          std::string *error = nullptr);
   // The caller transfers exclusive ownership of this single slot between
@@ -353,6 +356,8 @@ private:
     bool sampleAssetUnavailable = false;
     bool soundFont = false;
     bool midiRendering = false;
+    std::uint32_t impulseTailFrames = 0;
+    std::uint32_t preDelayFrames = 0;
     std::uint16_t drumParts = 1u << 9u;
     SoundFontMixerProjection *soundFontMixer = nullptr;
     AnalysisRole analysisRole = AnalysisRole::other;
@@ -461,6 +466,7 @@ private:
   std::map<std::uint32_t, std::uint64_t> telemetrySources_;
   std::uint64_t nextTelemetrySourceId_ = 0;
   std::atomic<std::uint32_t> pipelineLatency_{0};
+  std::atomic<std::uint32_t> convolutionTailFrames_{0};
   std::atomic<std::uint64_t> latencyRevision_{0};
   std::atomic<std::uint64_t> pipelinePlanRevision_{0};
   std::array<std::uint32_t, kMaxPipelineNodes> observedInstanceLatencies_{};

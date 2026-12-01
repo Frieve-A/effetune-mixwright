@@ -123,14 +123,74 @@ jobs:
           node external/effetune/tools/dsp-parity/run.mjs --native
           --native-runner "../../build/mac-release/external/effetune/dsp/effetune-dsp-parity-runner"
 
-      - name: Package VST3
+      - name: Package VST3 and Audio Unit
         run: |
           mkdir -p artifacts
-          ditto -c -k --sequesterRsrc --keepParent \
-            "build/mac-release/VST3/Release/EffeTune Mixwright.vst3" \
+          staging="$(mktemp -d)"
+          trap 'rm -rf "$staging"' EXIT
+          ditto "build/mac-release/VST3/Release/EffeTune Mixwright.vst3" \
+            "$staging/EffeTune Mixwright.vst3"
+          ditto "build/mac-release/AU/Release/EffeTune Mixwright.component" \
+            "$staging/EffeTune Mixwright.component"
+          ditto -c -k --sequesterRsrc "$staging" \
             "artifacts/EffeTune-Mixwright-macos-universal.zip"
 
-      - name: Upload VST3
+      - name: Validate the packaged Audio Unit through system discovery
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          effect='^[[:space:]]*aufx[[:space:]]+Mxwr[[:space:]]+Frve[[:space:]]'
+          music_effect='^[[:space:]]*aumf[[:space:]]+Mxwr[[:space:]]+Frve[[:space:]]'
+          instrument='^[[:space:]]*aumu[[:space:]]+Mxwi[[:space:]]+Frve[[:space:]]'
+          listing="$(/usr/bin/auval -a)"
+          if grep -Eq "$effect|$music_effect|$instrument" <<< "$listing"; then
+            echo "A Mixwright Audio Unit is already registered on this runner." >&2
+            exit 1
+          fi
+
+          bundle="EffeTune Mixwright.component"
+          components="$HOME/Library/Audio/Plug-Ins/Components"
+          mkdir -p "$components"
+          destination="$components/$bundle"
+          if [[ -e "$destination" || -L "$destination" ]]; then
+            echo "The Audio Unit validation destination already exists." >&2
+            exit 1
+          fi
+
+          staging="$(mktemp -d "$components/.mixwright-validation.XXXXXX")"
+          installed=""
+          cleanup() {
+            if [[ -n "$installed" ]]; then rm -rf "$installed"; fi
+            rm -rf "$staging"
+          }
+          trap cleanup EXIT
+          ditto -x -k "artifacts/EffeTune-Mixwright-macos-universal.zip" "$staging"
+          mv "$staging/$bundle" "$destination"
+          installed="$destination"
+          /usr/bin/codesign --verify --strict "$installed"
+
+          discovered=0
+          for ((attempt = 1; attempt <= 60; ++attempt)); do
+            if listing="$(/usr/bin/auval -a 2>&1)" &&
+                grep -Eq "$effect" <<< "$listing" && grep -Eq "$music_effect" <<< "$listing" && grep -Eq "$instrument" <<< "$listing"; then
+              discovered=1
+              break
+            fi
+            if ((attempt < 60)); then sleep 5; fi
+          done
+          if ((discovered == 0)); then
+            echo "System discovery did not list all packaged Mixwright Audio Units." >&2
+            printf '%s\n' "$listing" >&2
+            exit 1
+          fi
+
+          validation_failed=0
+          /usr/bin/auval -v aufx Mxwr Frve || validation_failed=1
+          /usr/bin/auval -v aumf Mxwr Frve || validation_failed=1
+          /usr/bin/auval -v aumu Mxwi Frve || validation_failed=1
+          exit "$validation_failed"
+
+      - name: Upload macOS plug-ins
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: artifacts/EffeTune-Mixwright-macos-universal.zip

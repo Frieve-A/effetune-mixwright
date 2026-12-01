@@ -2570,7 +2570,7 @@ int main(const int argc, char **argv) {
               if (!fallbackWebView.evaluate(
                       "document.documentElement.dataset.effetuneLoadError === "
                       "'missing-assets' && document.body?.innerText.includes("
-                      "'Reinstall the complete EffeTune Mixwright.vst3 bundle')",
+                      "'Reinstall the complete EffeTune Mixwright plug-in bundle')",
                       [&](std::string error, std::string result) {
                         missingResourceGuidanceShown =
                             error.empty() && result == "true";

@@ -30,7 +30,7 @@ else()
 endif()
 add_compile_definitions($<$<CONFIG:Release>:NDEBUG>)
 
-option(EFFETUNE_BUILD_PLUGIN "Build the VST3 plug-in" ON)
+option(EFFETUNE_BUILD_PLUGIN "Build the VST3 plug-in and macOS Audio Unit" ON)
 option(EFFETUNE_BUILD_TESTS "Build EffeTune VST unit tests" ON)
 option(EFFETUNE_BUILD_TOOLS "Build EffeTune VST command-line tools" ON)
 option(EFFETUNE_ENABLE_AVX2 "Use AVX2/FMA for the Windows x64 DSP and resampler" ON)
@@ -52,6 +52,10 @@ endif()
 
 if(EFFETUNE_BUILD_TESTS)
   include(CTest)
+endif()
+
+if(APPLE AND EFFETUNE_BUILD_PLUGIN AND NOT EFFETUNE_AUTOMATION_HOST_GATE_FIXTURE)
+  enable_language(OBJCXX)
 endif()
 
 include(cmake/Dependencies.cmake)

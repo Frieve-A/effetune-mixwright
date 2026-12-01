@@ -4,6 +4,8 @@
 #include "engine.h"
 #include "TonalBalanceEQPluginParams.h"
 #include "NoteSpectrogramPluginParams.h"
+#include "IRReverbPluginParams.h"
+#include "effetune/dsp/halfband.h"
 #include "SFZNotePlayerPluginParams.h"
 #include "RhythmAnalyzerPluginParams.h"
 #include "DisplayDspPolicy.h"
@@ -212,6 +214,21 @@ void addDroppedFrames(std::atomic<std::uint32_t> &destination,
       return;
     }
   }
+}
+
+// In engine frames, excluding the separately reported group delay.
+std::uint32_t impulseTailFrames(const RuntimeAsset &asset) noexcept {
+  // The multichannel float container also carries sample banks and model
+  // coefficients. Only the IR layouts give frames the meaning of a tap count.
+  const bool impulseLayout =
+      (asset.topology == 1u && asset.channels == 1u) ||                         // mono
+      (asset.topology == 2u && asset.channels == asset.processingChannels) ||    // independent
+      (asset.topology == 3u && asset.channels == 4u) ||                         // true stereo
+      (asset.topology == 4u && asset.pathCount != 0u);                          // matrix
+  if (asset.formatTag != ET_ASSET_F32_MULTICH || !asset.frames || !impulseLayout) return 0;
+  const auto divider = std::max(1u, asset.rateDivider);
+  return (asset.frames - 1u) * divider +
+      2u * static_cast<std::uint32_t>(dsp::Halfband2x::kLatency) * (divider - 1u) + 1u;
 }
 
 [[nodiscard]] std::uint64_t assetKey(const std::uint32_t logicalId, const std::uint32_t slot) noexcept {
@@ -553,6 +570,7 @@ void EngineHost::clearInstancesUnlocked(const std::span<const std::uint32_t> ret
                       std::memory_order_release);
   }
   activeDescriptorByteCount_ = 0;
+  convolutionTailFrames_.store(0, std::memory_order_release);
   assetPreparationLatencyPolling_ = false;
 }
 
@@ -993,6 +1011,12 @@ bool EngineHost::stageFloatsUnlocked(InstanceEntry &entry,
                                 static_cast<std::uint32_t>(packed.size()), paramsHash, 0) != ET_OK)
     return false;
   if (!entry.contextuallyBypassed) {
+    using IrParams = generated::IRReverbPluginParams;
+    if (paramsHash == IrParams::kHash && packed.size() == IrParams::kFloatCount) {
+      const float delay = packed[offsetof(IrParams, preDelay) / sizeof(float)];
+      const auto milliseconds = std::isfinite(delay) ? std::clamp(delay, 0.f, 500.f) : 0.f;
+      entry.preDelayFrames = static_cast<std::uint32_t>(std::ceil(milliseconds * sampleRate_ / 1000.));
+    }
     const auto rememberRange = [&](const auto &params) {
       if (entry.minimumMidi != params.minimumMidi || entry.maximumMidi != params.maximumMidi) {
         entry.minimumMidi = params.minimumMidi;
@@ -1073,14 +1097,14 @@ bool EngineHost::updateParameters(const std::uint32_t logicalId,
   if (!prepared_) {
     return false;
   }
+  const auto previousPreDelay = instance == instances_.end() ? 0u : instance->second.preDelayFrames;
   const auto updated = updateParametersUnlocked(logicalId, packed, paramsHash, parameterBytes);
   const auto latencyChanged = instance != instances_.end() &&
                               engine_->instanceLatency(instance->second.instance) !=
                                   previousLatency;
-  if (latencyChanged) {
-    pipelinePlanRevision_.fetch_add(1, std::memory_order_acq_rel);
+  if (latencyChanged) pipelinePlanRevision_.fetch_add(1, std::memory_order_acq_rel);
+  if (latencyChanged || (instance != instances_.end() && instance->second.preDelayFrames != previousPreDelay))
     (void)refreshLatencyUnlocked();
-  }
   return updated;
 }
 
@@ -1169,6 +1193,7 @@ bool EngineHost::stageAssetUnlocked(RuntimeAsset &asset, std::string *error) {
       setError(error, "The effect could not load the asset. Check the file and try again.");
       return false;
     }
+    found->second.impulseTailFrames = impulseTailFrames(asset);
     assetPreparationLatencyPolling_ |= assetPreparationPending(
         engine_->instanceAssetState(found->second.instance, asset.slot));
     return true;
@@ -1186,6 +1211,7 @@ bool EngineHost::stageAssetUnlocked(RuntimeAsset &asset, std::string *error) {
     setError(error, "DSP asset could not be committed");
     return false;
   }
+  found->second.impulseTailFrames = impulseTailFrames(asset);
   assetPreparationLatencyPolling_ = true;
   return true;
 }
@@ -1323,13 +1349,14 @@ bool EngineHost::applyAssetUpdate(PreparedAssetUpdate &pending,
     if (!storage.clear) restoreSoundFontMixerUnlocked(instance->second);
   }
   const auto state = engine_->instanceAssetState(instance->second.instance, storage.asset.slot);
+  const auto previousTail = std::exchange(instance->second.impulseTailFrames,
+      storage.clear ? 0u : impulseTailFrames(storage.asset));
   current->second.replayFailed = false;
   current->second.state.store(state, std::memory_order_release);
   assetPreparationLatencyPolling_ |= assetPreparationPending(state);
-  if (engine_->instanceLatency(instance->second.instance) != previousLatency) {
-    (void)refreshLatencyUnlocked();
-    pipelinePlanRevision_.fetch_add(1, std::memory_order_acq_rel);
-  }
+  const bool latencyChanged = engine_->instanceLatency(instance->second.instance) != previousLatency;
+  if (latencyChanged || previousTail != instance->second.impulseTailFrames) (void)refreshLatencyUnlocked();
+  if (latencyChanged) pipelinePlanRevision_.fetch_add(1, std::memory_order_acq_rel);
   return true;
 }
 
@@ -1390,6 +1417,8 @@ bool EngineHost::setAsset(RuntimeAsset asset, std::string *error) {
     const auto found = instances_.find(logicalId);
     if (found != instances_.end() && !found->second.contextuallyBypassed) {
       engine_->abortInstanceAsset(found->second.instance, slot);
+      found->second.impulseTailFrames = 0;
+      (void)refreshLatencyUnlocked();
     }
     assetPreparationLatencyPolling_ = refreshAssetStatesUnlocked();
     setError(error, "DSP asset cache could not be allocated");
@@ -1421,6 +1450,7 @@ bool EngineHost::clearAsset(const std::uint32_t logicalId, const std::uint32_t s
       found == instances_.end() ? 0u : engine_->instanceLatency(found->second.instance);
   if (found != instances_.end() && !found->second.contextuallyBypassed) {
     engine_->abortInstanceAsset(found->second.instance, slot);
+    if (slot == 0) found->second.impulseTailFrames = 0;
   }
   const auto key = (static_cast<std::uint64_t>(logicalId) << 32u) | slot;
   const auto cached = assets_.find(key);
@@ -2217,12 +2247,14 @@ bool EngineHost::refreshLatencyUnlocked(bool *instanceLatencyChanged) noexcept {
   }
   if (!validDescriptor(activeDescriptor_.data(), activeDescriptorByteCount_)) {
     observedLatencyNodes_.fill(false);
+    convolutionTailFrames_.store(0, std::memory_order_release);
     const auto previous = pipelineLatency_.exchange(0, std::memory_order_acq_rel);
     if (previous != 0) {
       latencyRevision_.fetch_add(1, std::memory_order_acq_rel);
     }
     return previous != 0;
   }
+  std::array<std::uint64_t, kMaxBus + 1> tails{};
   const auto previousLatencies = observedInstanceLatencies_;
   const auto previousNodes = observedLatencyNodes_;
   observedLatencyNodes_.fill(false);
@@ -2256,6 +2288,11 @@ bool EngineHost::refreshLatencyUnlocked(bool *instanceLatencyChanged) noexcept {
       continue;
     }
 
+    const auto *entry = analysisNodes_[index];
+    auto tail = tails[inputBus];
+    if (entry && entry->impulseTailFrames)
+      tail += std::uint64_t{entry->impulseTailFrames} + entry->preDelayFrames;
+    tails[outputBus] = std::max(tails[outputBus], tail);
     const auto instanceLatency = engine_->instanceLatency(readUint32(node));
     observedInstanceLatencies_[index] = instanceLatency;
     observedLatencyNodes_[index] = true;
@@ -2268,6 +2305,8 @@ bool EngineHost::refreshLatencyUnlocked(bool *instanceLatencyChanged) noexcept {
 
   // Kernel latencies above detect a stale plan, but only the upstream applied
   // plan is the latency the host may advertise.
+  convolutionTailFrames_.store(static_cast<std::uint32_t>(std::min<std::uint64_t>(tails[0], UINT32_MAX)),
+                               std::memory_order_release);
   const auto pipelineLatency = engine_->pipelineLatency();
   const auto previous = pipelineLatency_.exchange(pipelineLatency, std::memory_order_acq_rel);
   if (previous != pipelineLatency) {

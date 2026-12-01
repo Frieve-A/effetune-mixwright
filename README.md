@@ -1,9 +1,24 @@
 # EffeTune Mixwright
 
-EffeTune Mixwright brings EffeTune's C++ DSP engine and desktop interface to the VST® 3 format. Windows x64 is the primary target, with macOS arm64 and x86_64 as secondary targets. The plug-in handles one to eight audio channels and supports five-bus processing pipelines, a WebView interface, A/B state management, telemetry, and 1×, 2×, 4×, and 8× oversampling.
+EffeTune Mixwright brings EffeTune's C++ DSP engine and desktop interface to DAWs. It is available as VST® 3 on Windows x64 and as VST 3 and Audio Unit (AUv2) on macOS arm64 and x86_64. The plug-in handles one to eight audio channels and supports five-bus processing pipelines, a WebView interface, A/B state management, telemetry, and 1×, 2×, 4×, and 8× oversampling.
 
 - **Download:** [GitHub Releases](https://github.com/Frieve-A/effetune-mixwright/releases)
 - **Upstream:** [EffeTune](https://github.com/Frieve-A/effetune)
+
+## Installation
+
+Extract the archive for your platform and copy the complete bundle for your
+DAW's plug-in format to its plug-in folder. The macOS Universal archive includes
+both bundles, and either bundle provides the effect and the instrument.
+
+| Platform and format | Bundle | Installation folder |
+| --- | --- | --- |
+| Windows VST3 | `EffeTune Mixwright.vst3` | `C:\Program Files\Common Files\VST3` |
+| macOS VST3 | `EffeTune Mixwright.vst3` | `~/Library/Audio/Plug-Ins/VST3` |
+| macOS Audio Unit | `EffeTune Mixwright.component` | `~/Library/Audio/Plug-Ins/Components` |
+
+Restart the DAW or rescan plug-ins after installation. Keep the same plug-in
+format installed when reopening existing projects.
 
 ## SoundFont Instrument
 
@@ -56,6 +71,9 @@ The main build artifacts are:
 - Headless host: `build/windows-release/src/tools/effetune-headless.exe`
 - WebView assets: `build/windows-release/webview-assets`
 
+The macOS Release preset builds `build/mac-release/VST3/Release/EffeTune Mixwright.vst3`
+and `build/mac-release/AU/Release/EffeTune Mixwright.component`.
+
 ## Keyboard Shortcuts
 
 Space is passed to the host unless a focused control needs it or the UI handles
@@ -82,9 +100,9 @@ rejects unexpected changes to the construction code when the dependency is updat
 
 Use the **Visualizer** header button to view and edit analyzer layouts fed by the
 native pipeline output. The **Effect Pipeline** button returns to effect editing.
-Visualizer presets and imported images use the VST WebView's local storage.
-The music player, music library, and network music remain outside the VST interface.
-Upstream's LAN remote control is not available in this VST build.
+Visualizer presets and imported images use the plug-in WebView's local storage.
+The music player, music library, and network music remain outside the plug-in interface.
+Upstream's LAN remote control is unavailable in Mixwright.
 The first-run tour explains DAW audio input and the supported views; reopen it
 with **Settings → Take the tour**. **Settings → Help** opens the guide.
 Visualizer supports Custom Analog Meter detectors and dials, plus per-item
@@ -96,10 +114,10 @@ it. The displayed position is compensated for the plug-in's processing latency
 when the pipeline has latency. Negative project positions, and positions inside
 the first latency interval, display as zero. A host that supplies no process
 context displays zero until it provides a position.
-The desktop Browser and Video playback remain outside the VST interface.
+The desktop Browser and Video playback remain outside the plug-in interface.
 The add-item menu omits Video, Playback Control, Seek Bar, and Track
-Information. Lyrics items and the bundled Lyric Stage preset are available; the
-host supplies the lyrics through the `EffeTune.NowPlayingLyrics` message
+Information. Lyrics items and the bundled Lyric Stage preset can receive lyrics
+through the VST3 host message `EffeTune.NowPlayingLyrics`
 described in [docs/host-lyrics.md](docs/host-lyrics.md). Without host-supplied
 lyrics, a Lyrics item stays empty.
 Saved or imported Video items retain their layout data, with playback unavailable.
@@ -164,10 +182,10 @@ SFZ analysis.
 
 ## Measurement-Based Correction
 
-Electron and VST WebViews intentionally keep separate browser-storage profiles and origins.
+EffeTune's desktop app and Mixwright's WebView use separate browser-storage profiles and origins.
 To reuse a measurement, export the original, uncorrected measurement as JSON from EffeTune,
 open Room EQ in EffeTune Mixwright, and choose **Import...** beside the measurement list.
-The imported copy receives a new local identifier and stays available in the same VST WebView
+The imported copy receives a new local identifier and stays available in the same Mixwright WebView
 profile. Select it and choose **Delete** to remove the local copy and its stored impulse responses
 after confirmation. Effects that reference the deleted copy in the current A/B pipelines clear
 the selection and return to bypass.
@@ -204,6 +222,14 @@ node external/effetune/tools/dsp-parity/run.mjs --native \
 ```
 
 The relative path passed to `--native-runner` is resolved from `external/effetune`.
+
+On macOS, use `auval` to validate the installed Audio Unit effect, MIDI-controlled effect, and instrument. Select the MIDI-controlled effect when routing MIDI to an audio effect track.
+
+```sh
+auval -v aufx Mxwr Frve
+auval -v aumf Mxwr Frve
+auval -v aumu Mxwi Frve
+```
 
 To check unpublished upstream changes without editing the submodule, configure a
 separate local build with an explicit source directory:

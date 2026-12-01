@@ -235,6 +235,19 @@ if(APPLE AND TARGET effetune_plugin)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/verify_macos_bundle_info.cmake")
 endif()
 
+if(APPLE AND TARGET effetune_au_bundle)
+  add_executable(effetune_au_smoke audio/au_smoke.mm)
+  set_target_properties(effetune_au_smoke PROPERTIES
+    OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+  target_compile_options(effetune_au_smoke PRIVATE -fobjc-arc -Wall -Wextra -Wpedantic -Werror)
+  target_link_libraries(effetune_au_smoke PRIVATE
+    "-framework AudioToolbox" "-framework Cocoa" "-framework WebKit")
+  add_dependencies(effetune_au_smoke effetune_au_bundle)
+  add_test(NAME effetune_au_smoke
+    COMMAND effetune_au_smoke $<TARGET_BUNDLE_DIR:effetune_au>)
+  set_tests_properties(effetune_au_smoke PROPERTIES TIMEOUT 300)
+endif()
+
 if(WIN32 AND TARGET validator AND TARGET effetune_plugin)
   add_test(NAME effetune_vst3_validator
     COMMAND $<TARGET_FILE:validator>

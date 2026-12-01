@@ -1404,6 +1404,13 @@ void testEngineAssetTransferAndReplay() {
     expect(engine.assetState(91, 0) == ET_ASSET_STATE_ACTIVE, "the exchanged IR becomes active");
   };
   finishIrTransition();
+  expect(engine.convolutionTailFrames() == frames, "active IR length is available for host tail reporting");
+  auto delayed = runtime.packedParameters;
+  delayed.back() = 10.f;
+  expect(engine.updateParameters(91, delayed, runtime.paramsHash) &&
+             engine.convolutionTailFrames() == frames + 480u &&
+             engine.updateParameters(91, runtime.packedParameters, runtime.paramsHash),
+         "a stopped host sees the changed convolution pre-delay");
   auto malformed = asset;
   malformed.payload[0] = 0;
   const auto activeRevision = engine.pipelinePlanRevision();

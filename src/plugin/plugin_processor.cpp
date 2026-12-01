@@ -614,8 +614,9 @@ uint32 EffeTuneProcessor::midiControlMessage(const ParamID id, const ParamValue 
   return 0xb0u | channel | (controller << 8u) | (data << 16u);
 }
 
-EffeTuneProcessor::EffeTuneProcessor(const bool instrument)
-    : instrument_(instrument), telemetryScratch_(EngineHost::kDefaultTelemetryBytes + OutputAnalyzers::kTelemetryBytes) {
+EffeTuneProcessor::EffeTuneProcessor(const bool instrument, const HostAutomationTiming automationTiming)
+    : instrument_(instrument), automationTiming_(automationTiming),
+      telemetryScratch_(EngineHost::kDefaultTelemetryBytes + OutputAnalyzers::kTelemetryBytes) {
   state_.appVersion = EFFETUNE_PLUGIN_VERSION_STR;
 #if defined(EFFETUNE_AUTOMATION_HOST_GATE_FIXTURE)
   state_ = automationHostGateFixtureDocument();
@@ -662,6 +663,24 @@ FUnknown *EffeTuneProcessor::createInstrument(void *context) {
 }
 
 tresult PLUGIN_API EffeTuneProcessor::initialize(FUnknown *context) {
+  const auto result = initializeCore(context, {});
+  if (result != kResultOk) return result;
+  startEditorRuntime();
+  try {
+    choc::messageloop::initialise();
+    controlServiceTimer_ = std::make_unique<ControlServiceTimer>();
+    controlServiceTimer_->timer = choc::messageloop::Timer(50u, [this] {
+      serviceControl();
+      return true;
+    });
+  } catch (const std::exception &) {
+    controlServiceTimer_.reset();
+    return kResultFalse;
+  }
+  return kResultOk;
+}
+
+tresult EffeTuneProcessor::initializeCore(FUnknown *context, EditorMessageHandler handler) {
   const auto result = SingleComponentEffect::initialize(context);
   if (result != kResultOk) {
     return result;
@@ -701,47 +720,40 @@ tresult PLUGIN_API EffeTuneProcessor::initialize(FUnknown *context) {
   }
 #endif
   synchronizeAutomationBindings(false);
+  editorMessageHandler_ = handler ? std::move(handler) : EditorMessageHandler{
+      [this](std::string_view message) { return handleUiMessage(message); }};
+  {
+    std::scoped_lock editorLock(editorMutex_);
+    editorTerminating_ = false;
+  }
+  return kResultOk;
+}
+
+void EffeTuneProcessor::startEditorRuntime() {
   // The UI also owns the canonical JS parameter packers. Keep it alive while
   // the editor is closed so project state can rebuild a playable pipeline.
   try {
-    auto webView = std::make_shared<WebViewHost>(
-        [this](const std::string_view message) { return handleUiMessage(message); });
+    auto webView = std::make_shared<WebViewHost>(editorMessageHandler_);
     std::scoped_lock editorLock(editorMutex_);
-    editorTerminating_ = false;
-    webView_ = std::move(webView);
+    if (!editorTerminating_ && !webView_) webView_ = std::move(webView);
   } catch (const std::exception &) {
-    // A missing WebView runtime must not prevent the audio component loading;
-    // attachEditor() retries and the processor continues with its current DSP.
-    webView_.reset();
+    // attachEditor() retries, while native audio can continue independently.
   }
-  try {
-    choc::messageloop::initialise();
-    controlServiceTimer_ = std::make_unique<ControlServiceTimer>();
-    controlServiceTimer_->timer = choc::messageloop::Timer(
-        50u, [this] {
-          const trace::ScopedRole traceRole{trace::Role::timer};
-          // Node-enable automation reaches the DSP through the descriptor path,
-          // so it must not depend on the editor polling the bridge.
-          drainAutomationValues();
-          serviceLatencyUpdates();
-          // Carries a held gesture value to the host once a process() boundary
-          // has separated it from its own beginEdit. This tick is a carrier and
-          // not a trigger: it only observes processBlockEpoch_, on the thread
-          // VST3 permits an IComponentHandler call from. See
-          // serviceHeldHostEdits().
-          serviceHeldHostEdits();
-          // The only thread that writes the trace file. Everything above, and
-          // every audio block since the last tick, has only appended to the
-          // ring; this is where those records become lines. A no-op returning
-          // on a null pointer when the trace is off.
-          trace::flush();
-          return true;
-        });
-  } catch (const std::exception &) {
-    controlServiceTimer_.reset();
-    return kResultFalse;
-  }
-  return kResultOk;
+}
+
+void EffeTuneProcessor::serviceControl() {
+  const trace::ScopedRole traceRole{trace::Role::timer};
+  // Node-enable automation reaches the DSP through the descriptor path,
+  // so it must not depend on the editor polling the bridge.
+  drainAutomationValues();
+  serviceLatencyUpdates();
+  // Carries a held gesture value to the host once a process() boundary
+  // has separated it from its own beginEdit. This tick is a carrier and
+  // not a trigger: it only observes processBlockEpoch_, on the thread
+  // VST3 permits an IComponentHandler call from. See serviceHeldHostEdits().
+  serviceHeldHostEdits();
+  // Audio callbacks only enqueue trace records. Flush them on the UI timer.
+  trace::flush();
 }
 
 tresult PLUGIN_API EffeTuneProcessor::terminate() {
@@ -1677,12 +1689,32 @@ tresult PLUGIN_API EffeTuneProcessor::setParamNormalized(const ParamID tag,
   if (!std::isfinite(value)) {
     return result;
   }
+  retainStoppedHostValue(tag, value);
+  return result;
+}
+
+std::uint32_t EffeTuneProcessor::hostInputGeneration(const ParamID id) const noexcept {
+  const auto index = hostGestureIndex(id);
+  return index == kNoHostGestureIndex ? 0u : static_cast<std::uint32_t>(
+      controllerAuthorityGenerations_[index].load(std::memory_order_acquire));
+}
+
+void EffeTuneProcessor::applyDeferredHostParameter(const ParamID id, const ParamValue displayValue,
+                                                  const std::optional<float> immediateValue,
+                                                  const std::uint32_t generation) {
+  if (classifyHostInput(id) == HostInputDisposition::suppress) return;
+  SingleComponentEffect::setParamNormalized(id, displayValue);
+  if (immediateValue) retainStoppedHostValue(id, *immediateValue, generation);
+}
+
+void EffeTuneProcessor::retainStoppedHostValue(const ParamID tag, const ParamValue value,
+                                              const std::optional<std::uint32_t> expectedGeneration) {
   // Parameter::setNormalized() clamps, so any stopped fallback must retain the
   // clamped value the host reads back rather than the raw input.
   const auto adopted = std::clamp(static_cast<double>(value), 0.0, 1.0);
   const auto index = hostGestureIndex(tag);
   if (index == kNoHostGestureIndex) {
-    return result;
+    return;
   }
   const auto audioIdle =
       !componentActive_.load(std::memory_order_acquire) ||
@@ -1693,7 +1725,7 @@ tresult PLUGIN_API EffeTuneProcessor::setParamNormalized(const ParamID tag,
   // with the component inactive or the callback already proven idle may arm the
   // stopped fallback below.
   if (!audioIdle) {
-    return result;
+    return;
   }
   // No lane is ever claimed here. A host writing a slot that holds no binding is
   // writing one of the inactive placeholders the bank publishes to keep the
@@ -1715,21 +1747,22 @@ tresult PLUGIN_API EffeTuneProcessor::setParamNormalized(const ParamID tag,
     // restatement during the page reload may update its Parameter for the host,
     // but it must not be carried into either generation's DSP state.
     if (stateReplacementPending_.load(std::memory_order_acquire)) {
-      return result;
+      return;
     }
+    const auto authority = controllerAuthorityGenerations_[index].load(std::memory_order_acquire);
+    if (expectedGeneration && *expectedGeneration != static_cast<std::uint32_t>(authority)) return;
     if (index != kBypassHostGestureIndex) {
       const auto slot = static_cast<std::uint32_t>(index);
       const auto *target = automationBindings_.slot(slot);
       if (automationBindings_.binding(slot) == nullptr || target == nullptr) {
-        return result;
+        return;
       }
       pendingControllerWrites_[index].identity = target->identity;
     }
 
     auto &pending = pendingControllerWrites_[index];
     pending.normalized = adopted;
-    pending.authorityGeneration =
-        controllerAuthorityGenerations_[index].load(std::memory_order_acquire);
+    pending.authorityGeneration = authority;
     pending.pending = true;
     controllerWritePending_.store(true, std::memory_order_release);
   }
@@ -1738,7 +1771,6 @@ tresult PLUGIN_API EffeTuneProcessor::setParamNormalized(const ParamID tag,
   // in commitPendingControllerWritesLocked().
   commitPendingControllerWritesIfAudioIdle(
       /*waitForResources=*/true);
-  return result;
 }
 
 std::optional<std::uint32_t> EffeTuneProcessor::resolveAutomationSlot(
@@ -2754,7 +2786,7 @@ void EffeTuneProcessor::serviceHeldHostEdits() noexcept {
 }
 
 EffeTuneProcessor::HostInputDisposition
-EffeTuneProcessor::classifyHostInput(const ParamID parameterId) noexcept {
+EffeTuneProcessor::classifyHostInput(const ParamID parameterId) const noexcept {
   const auto index = hostGestureIndex(parameterId);
   if (index == kNoHostGestureIndex) {
     return HostInputDisposition::apply;
@@ -3310,7 +3342,7 @@ tresult PLUGIN_API EffeTuneProcessor::process(ProcessData &data) {
   }
   automationScheduler_.beginBlock(
       {absoluteStart, data.numSamples > 0 ? static_cast<std::uint32_t>(data.numSamples) : 0u,
-       rebase, flushOnly});
+       rebase, flushOnly, automationTiming_});
   ingestControllerWriteHandoffs();
   std::size_t midiCount = 0;
   std::uint64_t midiDropped = 0;
@@ -3445,6 +3477,8 @@ tresult PLUGIN_API EffeTuneProcessor::process(ProcessData &data) {
         }
       }
       automationScheduler_.beginQueue(parameterId);
+      const auto *rampPoints = automationTiming_ == HostAutomationTiming::immediate
+          ? dynamic_cast<const HostRampPoints *>(queue) : nullptr;
       const auto pointCount = std::min<int32>(
           rawPointCount,
           static_cast<int32>(AutomationScheduler::kMaximumPointsPerQueue));
@@ -3452,7 +3486,7 @@ tresult PLUGIN_API EffeTuneProcessor::process(ProcessData &data) {
         int32 offset = 0;
         ParamValue value = 0.0;
         if (queue->getPoint(pointIndex, offset, value) == kResultTrue) {
-          automationScheduler_.pushPoint(offset, value);
+          automationScheduler_.pushPoint(offset, value, rampPoints && rampPoints->rampsTo(pointIndex));
         }
       }
       if (rawPointCount > pointCount) {
@@ -4413,6 +4447,10 @@ void EffeTuneProcessor::serviceLatencyUpdates(const bool restartDebounce) {
 }
 
 tresult PLUGIN_API EffeTuneProcessor::setState(IBStream *stream) {
+  return restoreState(stream, true);
+}
+
+tresult EffeTuneProcessor::restoreState(IBStream *stream, bool reloadEditorNow) {
   frequencyPreview_.setFrequency(0.0);
   std::string json;
   PluginStateDocument decoded;
@@ -4466,6 +4504,11 @@ tresult PLUGIN_API EffeTuneProcessor::setState(IBStream *stream) {
   // override sees the pending marker and deliberately leaves the old bypass
   // atomic and scheduler untouched until the runtime replacement arrives.
   setParamNormalized(kBypassParameterId, restoredBypass ? 1.0 : 0.0);
+  if (reloadEditorNow) reloadEditor();
+  return kResultOk;
+}
+
+void EffeTuneProcessor::reloadEditor() {
   std::shared_ptr<WebViewHost> webView;
   {
     std::scoped_lock editorLock(editorMutex_);
@@ -4476,7 +4519,6 @@ tresult PLUGIN_API EffeTuneProcessor::setState(IBStream *stream) {
   if (webView != nullptr) {
     (void)webView->evaluate("window.location.reload();", {});
   }
-  return kResultOk;
 }
 
 tresult PLUGIN_API EffeTuneProcessor::getState(IBStream *stream) {
@@ -4509,6 +4551,13 @@ tresult PLUGIN_API EffeTuneProcessor::getState(IBStream *stream) {
                  bytesWritten == static_cast<int32>(json.size())
              ? kResultOk
              : kResultFalse;
+}
+
+uint32 PLUGIN_API EffeTuneProcessor::getTailSamples() {
+  const auto factor = std::max(1u, activeOversamplingFactor_.load(std::memory_order_acquire));
+  const std::uint64_t tail = bypass_.load(std::memory_order_acquire) ? 0u : engine_.convolutionTailFrames();
+  const auto samples = latencySamples_.load(std::memory_order_acquire) + (tail + factor - 1u) / factor;
+  return static_cast<uint32>(std::min<std::uint64_t>(samples, UINT32_MAX));
 }
 
 uint32 PLUGIN_API EffeTuneProcessor::getLatencySamples() {
@@ -4554,10 +4603,7 @@ bool EffeTuneProcessor::attachEditor(void *owner, void *parent,
       webView = webView_;
     }
     if (webView == nullptr) {
-      auto created = std::make_shared<WebViewHost>(
-          [this](const std::string_view message) {
-            return handleUiMessage(message);
-          });
+      auto created = std::make_shared<WebViewHost>(editorMessageHandler_);
       std::scoped_lock editorLock(editorMutex_);
       if (!editorTerminating_ && webView_ == nullptr) {
         webView_ = created;
@@ -4683,7 +4729,8 @@ namespace {
 
 } // namespace
 
-std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
+std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
+                                               const std::function<void()> &beforeUserInteraction) {
   const trace::ScopedRole traceRole{trace::Role::ui};
   std::uint64_t requestStateEpoch = 0;
   std::uint64_t requestPageGeneration = 0;
@@ -4712,6 +4759,7 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
     const auto filesMode = choc::json::parse(message.content)["mode"].getWithDefault<std::string>("folder") == "files";
     std::optional<std::filesystem::path> selected;
     std::vector<std::filesystem::path> selectedFiles;
+    if (beforeUserInteraction) beforeUserInteraction();
 #if defined(EFFETUNE_PROCESSOR_TEST_HOOKS)
     if (filesMode) selectedFiles = sfzFilesChooserForTesting_ ? sfzFilesChooserForTesting_() : chooseSfzFiles();
     else selected = sfzFolderChooserForTesting_ ? sfzFolderChooserForTesting_() : chooseSfzFolder();
@@ -4935,6 +4983,7 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
   }
 
   if (message.action == UiAction::openExternalUrl) {
+    if (beforeUserInteraction) beforeUserInteraction();
     return bridgeResult(openExternalUrl(message.url, &error), error);
   }
 
@@ -5411,6 +5460,7 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
   }
 
   if (message.action == UiAction::openPresetDialog) {
+    if (beforeUserInteraction) beforeUserInteraction();
     const auto selected = choosePresetToOpen();
     auto result = choc::value::createObject({});
     result.addMember("ok", true);
@@ -5429,6 +5479,7 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
   }
 
   if (message.action == UiAction::exportDiagnostics) {
+    if (beforeUserInteraction) beforeUserInteraction();
     const auto selected = chooseDiagnosticsToSave(&error);
     if (requestPageGeneration != uiPageGeneration_.load(std::memory_order_acquire) ||
         (!selected && error.empty())) {
@@ -5456,6 +5507,7 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
     // A modal chooser pumps host events and may reenter cancellation, editor
     // teardown or another begin. Hold no export lock while it is running, and
     // accept its result only if that same request still owns the generation.
+    if (beforeUserInteraction) beforeUserInteraction();
 #if defined(EFFETUNE_PROCESSOR_TEST_HOOKS)
     const auto selected = backupSaveChooserForTesting_
         ? backupSaveChooserForTesting_(message.defaultName)
@@ -5487,6 +5539,7 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
   }
 
   if (message.action == UiAction::savePresetDialog) {
+    if (beforeUserInteraction) beforeUserInteraction();
     const auto selected = choosePresetToSave(message.defaultName);
     auto result = choc::value::createObject({});
     result.addMember("ok", true);

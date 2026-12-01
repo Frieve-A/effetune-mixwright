@@ -103,11 +103,14 @@ float dotProduct(const float *left, const float *right, const std::uint32_t coun
   high = _mm_shuffle_ps(sum, sum, 1);
   result = _mm_cvtss_f32(_mm_add_ss(sum, high));
 #elif defined(__aarch64__) || defined(_M_ARM64)
-  auto sum = vdupq_n_f32(0.0f);
-  for (; index + 4u <= count; index += 4u) {
-    sum = vmlaq_f32(sum, vld1q_f32(left + index), vld1q_f32(right + index));
+  // Shorter independent accumulation chains reduce cancellation error in the stop band.
+  auto even = vdupq_n_f32(0.0f);
+  auto odd = vdupq_n_f32(0.0f);
+  for (; index + 8u <= count; index += 8u) {
+    even = vfmaq_f32(even, vld1q_f32(left + index), vld1q_f32(right + index));
+    odd = vfmaq_f32(odd, vld1q_f32(left + index + 4), vld1q_f32(right + index + 4));
   }
-  result = vaddvq_f32(sum);
+  result = vaddvq_f32(vaddq_f32(even, odd));
 #endif
   for (; index < count; ++index) {
     result += left[index] * right[index];

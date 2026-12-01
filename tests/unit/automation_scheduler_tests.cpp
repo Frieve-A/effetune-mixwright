@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -522,6 +523,50 @@ void testContinuousCursorAcrossBlocksAndReprepare() {
          "sample-rate prepare preserves audio-owned current and interpolation cursor");
 }
 
+void testImmediateAutomationAtHostSampleOffsets() {
+  AutomationScheduler scheduler;
+  expect(scheduler.prepare(48000.0), "immediate scheduler prepare");
+  expect(scheduler.configure(0, kFirstEffectAutomationParameterId,
+                             AutomationMode::continuous, 0.25),
+         "immediate continuous slot configure");
+  scheduler.beginBlock({0, 64, false, false, HostAutomationTiming::immediate});
+  scheduler.beginQueue(kFirstEffectAutomationParameterId);
+  scheduler.pushPoint(27, 0.75);
+  scheduler.pushPoint(27, 0.5);
+  scheduler.pushPoint(64, 0.125);
+  scheduler.endQueue();
+  scheduler.finishIntake();
+  auto applied = drain(scheduler, 0);
+  scheduler.completeBlock(true);
+  std::erase_if(applied, [](const auto &change) {
+    return change.parameterId != kFirstEffectAutomationParameterId;
+  });
+  expect(applied.size() == 2 && applied[0].sample == 0 && close(applied[0].value, 0.25) &&
+             applied[1].sample == 27 && close(applied[1].value, 0.5),
+         "immediate edits hold the prior value, then change at their exact sample");
+
+  const auto renderImmediate = [&](const std::int64_t start,
+                                   std::initializer_list<std::pair<std::int32_t, double>> points) {
+    scheduler.beginBlock({start, 64, false, false, HostAutomationTiming::immediate});
+    scheduler.beginQueue(kFirstEffectAutomationParameterId);
+    for (const auto &[offset, value] : points) scheduler.pushPoint(offset, value);
+    scheduler.endQueue();
+    scheduler.finishIntake();
+    auto result = drain(scheduler, start);
+    scheduler.completeBlock(true);
+    return result;
+  };
+  const auto carried = renderImmediate(64, {{64, 0.375}});
+  expect(carried.size() == 1 && carried[0].sample == 64 && close(carried[0].value, 0.125),
+         "incoming carry survives an edit at the current block end");
+  const auto overridden = renderImmediate(128, {{0, 0.625}, {64, 0.75}});
+  expect(overridden.size() == 1 && overridden[0].sample == 128 && close(overridden[0].value, 0.625),
+         "current offset-zero edit takes precedence over the incoming carry");
+  const auto finalCarry = renderImmediate(192, {});
+  expect(finalCarry.size() == 1 && finalCarry[0].sample == 192 && close(finalCarry[0].value, 0.75),
+         "outgoing carry survives an edit at the current block start");
+}
+
 void testQuantumReconfigurationAdoptsAtBlockBoundary() {
   AutomationScheduler scheduler;
   expect(scheduler.prepare(48000.0), "atomic quantum scheduler prepare");
@@ -633,6 +678,7 @@ int main() {
     testFlushPublishAndRetry();
     testPartitionEquivalenceAndDiagnostics();
     testContinuousCursorAcrossBlocksAndReprepare();
+    testImmediateAutomationAtHostSampleOffsets();
     testQuantumReconfigurationAdoptsAtBlockBoundary();
     testOverflowLatestAndFailureCollapsePriority();
     std::cout << "EffeTune automation scheduler tests passed\n";
