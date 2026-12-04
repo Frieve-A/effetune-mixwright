@@ -352,15 +352,24 @@ void verifyEditorSizing(NSView *editor, WKWebView *webView) {
   require(editor.frame.size.width == expectedWidth,
           "The AU Cocoa editor used a narrow host hint as its initial width");
   const auto checkColumnsFit = [&] {
+    const CGFloat expectedZoom = std::min<CGFloat>(1, editor.bounds.size.width / defaultWidth);
+    require(std::abs(webView.pageZoom - expectedZoom) < 1.0e-6,
+            "The AU WebView zoom did not follow the editor width");
     NSString *script = [NSString stringWithUTF8String:R"JS(
       for (let attempt = 0; !window.app?.initialized && attempt < 100; ++attempt)
         await new Promise(resolve => setTimeout(resolve, 20));
+      // Measure the viewport and columns with the same coordinate API at page zoom.
+      const viewportProbe = document.createElement('div');
+      viewportProbe.style.cssText = 'position:fixed;inset:0;visibility:hidden;pointer-events:none;margin:0;padding:0;border:0';
+      document.documentElement.append(viewportProbe);
+      const viewport = viewportProbe.getBoundingClientRect();
+      viewportProbe.remove();
       const sidebar = document.getElementById('pluginList')?.getBoundingClientRect();
       const column = document.querySelector('.pipeline-column')?.getBoundingClientRect();
-      const viewportWidth = document.documentElement.clientWidth;
-      return { fits: !!sidebar && !!column && sidebar.width > 0 && sidebar.left >= -1 &&
-               column.width > 0 && column.right <= viewportWidth + 1,
-               sidebarRight: sidebar?.right, columnRight: column?.right, viewportWidth };
+      const fitsInsideViewport = rect => rect && rect.width > 0 &&
+        rect.left >= viewport.left - 1 && rect.right <= viewport.right + 1;
+      return { fits: viewport.width > 0 && !!fitsInsideViewport(sidebar) && !!fitsInsideViewport(column),
+               sidebarRight: sidebar?.right, columnRight: column?.right, viewportRight: viewport.right };
     )JS"];
     NSDictionary *result = runEditorScript(webView, script);
     if (![result[@"fits"] isEqualToNumber:@YES]) {
@@ -377,7 +386,6 @@ void verifyEditorSizing(NSView *editor, WKWebView *webView) {
   };
   resize(NSMakeSize(960, 560));
   resize(NSMakeSize(defaultWidth, 700));
-  require(webView.pageZoom == 1, "The AU editor did not restore full-size content");
 }
 
 void verifyTransportPosition(AudioUnit unit, WKWebView *webView, Float64 &sampleTime) {
