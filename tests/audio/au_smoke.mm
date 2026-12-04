@@ -358,18 +358,20 @@ void verifyEditorSizing(NSView *editor, WKWebView *webView) {
     NSString *script = [NSString stringWithUTF8String:R"JS(
       for (let attempt = 0; !window.app?.initialized && attempt < 100; ++attempt)
         await new Promise(resolve => setTimeout(resolve, 20));
-      // Measure the viewport and columns with the same coordinate API at page zoom.
-      const viewportProbe = document.createElement('div');
-      viewportProbe.style.cssText = 'position:fixed;inset:0;visibility:hidden;pointer-events:none;margin:0;padding:0;border:0';
-      document.documentElement.append(viewportProbe);
-      const viewport = viewportProbe.getBoundingClientRect();
-      viewportProbe.remove();
       const sidebar = document.getElementById('pluginList')?.getBoundingClientRect();
       const column = document.querySelector('.pipeline-column')?.getBoundingClientRect();
+      // Older WebKit can scale fixed and in-flow rectangles differently at page zoom.
+      // Read the layout viewport width through an in-flow box like the editor panels.
+      const viewportProbe = document.createElement('div');
+      viewportProbe.style.cssText = 'height:0;visibility:hidden;margin:0;padding:0;border:0';
+      viewportProbe.style.width = `${document.documentElement.clientWidth}px`;
+      document.body.append(viewportProbe);
+      const viewportRight = viewportProbe.getBoundingClientRect().width;
+      viewportProbe.remove();
       const fitsInsideViewport = rect => rect && rect.width > 0 &&
-        rect.left >= viewport.left - 1 && rect.right <= viewport.right + 1;
-      return { fits: viewport.width > 0 && !!fitsInsideViewport(sidebar) && !!fitsInsideViewport(column),
-               sidebarRight: sidebar?.right, columnRight: column?.right, viewportRight: viewport.right };
+        rect.left >= -1 && rect.right <= viewportRight + 1;
+      return { fits: viewportRight > 0 && !!fitsInsideViewport(sidebar) && !!fitsInsideViewport(column),
+               sidebarRight: sidebar?.right, columnRight: column?.right, viewportRight };
     )JS"];
     NSDictionary *result = runEditorScript(webView, script);
     if (![result[@"fits"] isEqualToNumber:@YES]) {
