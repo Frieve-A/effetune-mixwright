@@ -358,20 +358,31 @@ void verifyEditorSizing(NSView *editor, WKWebView *webView) {
     NSString *script = [NSString stringWithUTF8String:R"JS(
       for (let attempt = 0; !window.app?.initialized && attempt < 100; ++attempt)
         await new Promise(resolve => setTimeout(resolve, 20));
-      const sidebar = document.getElementById('pluginList')?.getBoundingClientRect();
-      const column = document.querySelector('.pipeline-column')?.getBoundingClientRect();
-      // Older WebKit can scale fixed and in-flow rectangles differently at page zoom.
-      // Read the layout viewport width through an in-flow box like the editor panels.
-      const viewportProbe = document.createElement('div');
-      viewportProbe.style.cssText = 'height:0;visibility:hidden;margin:0;padding:0;border:0';
-      viewportProbe.style.width = `${document.documentElement.clientWidth}px`;
-      document.body.append(viewportProbe);
-      const viewportRight = viewportProbe.getBoundingClientRect().width;
-      viewportProbe.remove();
-      const fitsInsideViewport = rect => rect && rect.width > 0 &&
-        rect.left >= -1 && rect.right <= viewportRight + 1;
-      return { fits: viewportRight > 0 && !!fitsInsideViewport(sidebar) && !!fitsInsideViewport(column),
-               sidebarRight: sidebar?.right, columnRight: column?.right, viewportRight };
+      const sidebar = document.getElementById('pluginList');
+      const column = document.querySelector('.pipeline-column');
+      if (!sidebar || !column) return { fits: false, sidebarFound: !!sidebar, columnFound: !!column };
+      // Ask WebKit to intersect the rendered panels with the viewport. Compare
+      // widths so a panel can extend vertically while still fitting horizontally.
+      return await new Promise(resolve => {
+        const bounds = new Map();
+        const observer = new IntersectionObserver(entries => {
+          for (const entry of entries) {
+            bounds.set(entry.target, {
+              visible: entry.intersectionRect.width,
+              total: entry.boundingClientRect.width
+            });
+          }
+          if (!bounds.has(sidebar) || !bounds.has(column)) return;
+          observer.disconnect();
+          const sidebarBounds = bounds.get(sidebar);
+          const columnBounds = bounds.get(column);
+          const fits = [sidebarBounds, columnBounds].every(({ visible, total }) =>
+            total > 0 && visible > 0 && visible + 1 >= total);
+          resolve({ fits, sidebar: sidebarBounds, column: columnBounds });
+        });
+        observer.observe(sidebar);
+        observer.observe(column);
+      });
     )JS"];
     NSDictionary *result = runEditorScript(webView, script);
     if (![result[@"fits"] isEqualToNumber:@YES]) {
