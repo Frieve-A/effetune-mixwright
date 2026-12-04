@@ -514,6 +514,15 @@ displayedAutomationValue(const AutomationTargetDescriptor &target,
   return false;
 }
 
+[[nodiscard]] bool isRendererHostedPlugin(const PluginState &plugin) {
+  const auto extra = choc::json::parse(plugin.extraJson);
+  const auto type = extra["type"].getWithDefault<std::string_view>({});
+  if (!type.empty()) {
+    return type == "Vst3Plugin" || type == "AuPlugin";
+  }
+  return plugin.name == "VST 3" || plugin.name == "Audio Unit";
+}
+
 constexpr auto kSoundFontMixerStateKey = "soundFontMixerV1";
 constexpr std::array kSoundFontMixerFields{
     &SoundFontMixerChannel::bankMsb, &SoundFontMixerChannel::bankLsb,
@@ -4462,6 +4471,14 @@ tresult EffeTuneProcessor::restoreState(IBStream *stream, bool reloadEditorNow) 
        exceedsNativeStateCapacity(decoded.pipelineB, engine_.kernels()))) {
     return kResultFalse;
   }
+  // Older saves may mark renderer-known hosted nodes as unknown sidecars.
+  for (auto *pipeline : {&decoded.pipelineA, &decoded.pipelineB}) {
+    for (auto &plugin : pipeline->plugins) {
+      if (plugin.unknown && isRendererHostedPlugin(plugin)) {
+        plugin.unknown = false;
+      }
+    }
+  }
   // A restore replaces the pipeline the user's hand was on and then destroys
   // the JS context outright, so the editor's own release path can never run for
   // whatever is open here: the reloaded page starts with no gesture targets at
@@ -5703,15 +5720,21 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
                                      std::vector<RuntimePlugin> &runtimes) {
     pipeline.plugins.reserve(source.size());
     runtimes.reserve(source.size());
+    auto skippedHosted = false;
     for (auto &plugin : source) {
       if (!plugin.runtime.type.empty() &&
           engine_.kernels().contains(plugin.runtime.type)) {
         runtimes.push_back(std::move(plugin.runtime));
+      } else if (isRendererHostedPlugin(plugin.logical)) {
+        // These nodes remain editable in the renderer and have no native DSP.
+        plugin.logical.unknown = false;
+        skippedHosted = true;
       } else if (!isSectionPlugin(plugin.logical)) {
         plugin.logical.unknown = true;
       }
       pipeline.plugins.push_back(std::move(plugin.logical));
     }
+    return skippedHosted;
   };
   // A preset load or an undo carries values the user explicitly asked for, so a
   // bound target it names must follow the payload rather than be overlaid with
@@ -5810,7 +5833,7 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
   if (message.action == UiAction::rebuildPipeline) {
     PipelineState pipeline;
     std::vector<RuntimePlugin> runtimes;
-    decodePipeline(message.plugins, pipeline, runtimes);
+    const auto skippedHosted = decodePipeline(message.plugins, pipeline, runtimes);
     pauseBulkRequestBeforeCommitForTesting();
     auto contextuallyUnsupported = false;
     if (stateReplacementPending_.load(std::memory_order_acquire)) {
@@ -5898,14 +5921,14 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
       result.addMember("success", true);
       result.addMember(
           "skippedUnsupported",
-          contextuallyUnsupported ||
+          skippedHosted || contextuallyUnsupported ||
               std::any_of(pipeline.plugins.begin(), pipeline.plugins.end(),
                           [](const PluginState &plugin) { return plugin.unknown; }));
       appendExecutionStates(result);
       appendActiveAutomationSnapshot(result);
       return choc::json::toString(result);
     }
-    auto skippedUnsupported = std::any_of(
+    auto skippedUnsupported = skippedHosted || std::any_of(
         pipeline.plugins.begin(), pipeline.plugins.end(),
         [](const PluginState &plugin) { return plugin.unknown; });
     auto latencyChanged = false;
@@ -6008,12 +6031,11 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
     PipelineState pipelineB;
     std::vector<RuntimePlugin> runtimesA;
     std::vector<RuntimePlugin> runtimesB;
-    decodePipeline(message.pipelineA, pipelineA, runtimesA);
+    const auto skippedHostedA = decodePipeline(message.pipelineA, pipelineA, runtimesA);
+    const auto skippedHostedB = message.pipelineBInitialized &&
+                                decodePipeline(message.pipelineB, pipelineB, runtimesB);
     auto contextuallyUnsupportedA = false;
     auto contextuallyUnsupportedB = false;
-    if (message.pipelineBInitialized) {
-      decodePipeline(message.pipelineB, pipelineB, runtimesB);
-    }
     pauseBulkRequestBeforeCommitForTesting();
 
     PipelineState active;
@@ -6120,7 +6142,8 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
     result.addMember("ok", true);
     result.addMember("success", true);
     const auto skippedUnsupported =
-        contextuallyUnsupportedA || contextuallyUnsupportedB ||
+        skippedHostedA || skippedHostedB || contextuallyUnsupportedA ||
+        contextuallyUnsupportedB ||
         std::any_of(pipelineA.plugins.begin(), pipelineA.plugins.end(),
                     [](const PluginState &plugin) { return plugin.unknown; }) ||
         std::any_of(pipelineB.plugins.begin(), pipelineB.plugins.end(),

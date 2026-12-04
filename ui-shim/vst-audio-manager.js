@@ -54,12 +54,19 @@ function normalizePlugin(plugin, owner) {
   const channel = plugin.channel !== undefined ? plugin.channel : (logical?.channel ?? null);
   const executionCapabilities = getPluginExecutionCapabilities(logical) ||
     getPluginExecutionCapabilities(plugin);
+  // Routing stays at the top level. Live values take precedence over preset projections.
+  const { ib, ob, ch, ...serializable } = logical?.getSerializableParameters?.() || {};
+  // The native merge preserves missing fields. Send an empty selection to clear old rows.
+  if (plugin.type === 'HeadphoneEQPlugin' && logical?.selectedMeasurements?.length === 0) {
+    serializable.selectedMeasurements = [];
+  }
   const normalized = {
     id: plugin.id,
     type: plugin.type,
     name: plugin.name || logical?.name || logical?.constructor?.name || plugin.type,
     enabled: plugin.enabled !== false,
     parameters: {
+      ...serializable,
       ...plugin.parameters,
       _uiCollapsed: (logical?._uiCollapsed ?? plugin.parameters?._uiCollapsed) === true,
       _uiLocked: (logical?._uiLocked ?? plugin.parameters?._uiLocked) === true
@@ -1869,8 +1876,15 @@ export class AudioManager extends BrowserAudioManager {
       resolved.push({ delta, descriptor, identity });
     }
     if (resolved.length === 0) return false;
-    const parameters = { ...plugin.getParameters() };
+    // Only send the automated fields. Replaying unrelated controls can
+    // restart IR preparation on every automation update.
+    const currentParameters = plugin.getParameters();
+    const parameters = {};
     for (const { delta, descriptor } of resolved) {
+      const key = descriptor.containerKey;
+      if (key && !Object.hasOwn(parameters, key)) {
+        parameters[key] = currentParameters[key];
+      }
       writeAutomationPlain(parameters, descriptor,
         normalizedAutomationToStorage(descriptor, delta.normalized));
     }

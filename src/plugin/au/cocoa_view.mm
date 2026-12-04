@@ -6,11 +6,14 @@
 
 #import <AudioUnit/AUCocoaUIView.h>
 #import <Cocoa/Cocoa.h>
+#import <WebKit/WebKit.h>
 
 #include <cmath>
 #include <utility>
 
 namespace {
+
+using effetune::vst::plugin::kDefaultEditorWidth;
 
 Steinberg::ViewRect editorRect(NSSize size) {
   using effetune::vst::plugin::scaleEditorDimension;
@@ -48,8 +51,16 @@ bool hasEditorSize(NSSize size) {
       rect = preferred;
     }
   }
+  // A host's preferred width can be too small for the list and a pipeline column.
+  rect.right = std::max(rect.getWidth(), kDefaultEditorWidth);
+  if (NSScreen *screen = NSScreen.mainScreen) {
+    const auto visible = editorRect(screen.visibleFrame.size);
+    rect.right = std::min(rect.getWidth(), visible.getWidth());
+    rect.bottom = std::min(rect.getHeight(), visible.getHeight());
+  }
   self = [super initWithFrame:NSMakeRect(0, 0, rect.getWidth(), rect.getHeight())];
   if (self != nil) {
+    self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     controller_ = controller;
     editor_ = std::move(editor);
     editor_->onSize(&rect);
@@ -64,6 +75,7 @@ bool hasEditorSize(NSSize size) {
   if (editor_ && !attached_) {
     attached_ = editor_->attached((__bridge void *)self, Steinberg::kPlatformTypeNSView) ==
                 Steinberg::kResultOk;
+    if (attached_) [self fitEditorWidth];
   }
   return attached_;
 }
@@ -89,6 +101,18 @@ bool hasEditorSize(NSSize size) {
   if (editor_ && hasEditorSize(size)) {
     auto rect = editorRect(size);
     editor_->onSize(&rect);
+    [self fitEditorWidth];
+  }
+}
+
+- (void)fitEditorWidth {
+  const CGFloat zoom = std::min<CGFloat>(1, self.bounds.size.width / kDefaultEditorWidth);
+  for (NSView *subview in self.subviews) {
+    if ([subview isKindOfClass:WKWebView.class]) {
+      WKWebView *webView = (WKWebView *)subview;
+      if (webView.pageZoom != zoom) webView.pageZoom = zoom;
+      break;
+    }
   }
 }
 

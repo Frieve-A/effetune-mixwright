@@ -1209,6 +1209,62 @@ test('native payload carries upstream execution capabilities without persisting 
     'legacy declarations remain sourced from the upstream compatibility table');
 });
 
+test('native rebuilds and updates preserve serializable state alongside live DSP parameters', async () => {
+  const { hostCalls, port } = createNativePort();
+  const rows = [
+    { key: 'first', label: 'First', mr: [1], mt: [2] },
+    { key: 'second', label: 'Second', mr: [3], mt: [] }
+  ];
+  const headphone = {
+    id: 91, enabled: true, selectedMeasurements: rows,
+    getParameters: () => ({ ca: 75, liveOnly: true }),
+    getSerializableParameters() {
+      return { ca: 50, ib: 1, ob: 2, ch: 'A',
+        ...(this.selectedMeasurements.length > 0 && { selectedMeasurements: this.selectedMeasurements }) };
+    },
+    getWorkletPluginData(parameters = this.getParameters()) {
+      return { id: this.id, type: 'HeadphoneEQPlugin', parameters, wasmParams: new Float32Array([75]) };
+    }
+  };
+  const hosted = {
+    id: 92, enabled: true, st: 'AP8=',
+    getParameters: () => ({ sh: 'snapshot' }),
+    getSerializableParameters() { return { st: this.st, ...this.getParameters() }; },
+    getWorkletPluginData(parameters = this.getParameters()) {
+      return { id: this.id, type: 'Vst3Plugin', parameters };
+    }
+  };
+  port.owner.pipelineA = [headphone, hosted];
+  try {
+    await port.postMessage({ type: 'updatePlugins', plugins: [
+      headphone.getWorkletPluginData(), hosted.getWorkletPluginData()
+    ] });
+    const [{ parameters, wasmParams }, hostedPayload] = hostCalls.find(
+      call => call.type === 'pipeline/rebuild').payload.plugins;
+    assert.deepEqual(parameters.selectedMeasurements, rows);
+    assert.deepEqual({ ...parameters }, {
+      selectedMeasurements: rows, ca: 75, liveOnly: true, _uiCollapsed: false, _uiLocked: false
+    });
+    assert.deepEqual(Array.from(wasmParams), [75]);
+    assert.equal(hostedPayload.parameters.st, 'AP8=');
+    assert.equal(hostedPayload.parameters.sh, 'snapshot');
+
+    headphone.selectedMeasurements = [];
+    hosted.st = '';
+    for (const plugin of [headphone, hosted]) {
+      const updated = port.postMessage({ type: 'updatePlugin', plugin: plugin.getWorkletPluginData() });
+      port.flushPluginUpdates();
+      await updated;
+    }
+    const updates = hostCalls.filter(call => call.type === 'pipeline/updatePlugin');
+    assert.equal(updates.length, 2);
+    assert.deepEqual(Array.from(updates[0].payload.plugin.parameters.selectedMeasurements), []);
+    assert.equal(updates[1].payload.plugin.parameters.st, '');
+  } finally {
+    port.close();
+  }
+});
+
 test('effect panel state reaches native updates and history images for both A/B pipelines', async () => {
   const { context, hostCalls, port } = createNativePort();
   const start = source.indexOf('  serializePipeline(');
@@ -4556,10 +4612,46 @@ test('a preserved startup rebuild registers native asset membership', async () =
   assert.deepEqual(calls, ['membership', 'audioGraphRebuilt']);
 });
 
-test('startup membership lets a recreated IR Reverb reach ready', async () => {
+const hostAutomationStart = source.indexOf('  applyHostAutomationDeltas(');
+const hostAutomationMethods = source.slice(hostAutomationStart,
+  source.indexOf('\n  async synchronizeNativeContext(', hostAutomationStart));
+
+test('multiband automation updates selected bands without recalculating crossovers', async () => {
+  const { context, port } = createNativePort();
+  context.document.querySelector = () => null;
+  context.document.getElementById = () => null;
+  const multiband = await readFile(
+    path.join(projectRoot, 'external/effetune/plugins/dynamics/multiband_compressor.js'), 'utf8');
+  vm.runInNewContext(`${pluginBaseSource}\n${multiband}
+    this.plugin = new MultibandCompressorPlugin();
+    this.Manager = class { ${hostAutomationMethods} };`, context);
+  const { plugin } = context;
+  plugin.id = 41;
+  const before = plugin.bands.map(band => ({ ...band }));
+  let crossoverUpdates = 0;
+  plugin._normalizeCrossoverFrequencies = () => { crossoverUpdates += 1; };
+  const manager = Object.assign(new context.Manager(), {
+    pipelineA: [plugin], nativePort: port, hostAutomationApplyDepth: 0
+  });
+  manager.applyHostAutomationDeltas([
+    { pipeline: 'A', pluginId: 41, pluginType: 'MultibandCompressorPlugin',
+      parameterKey: 't', elementIndex: 0, normalized: 0.5 },
+    { pipeline: 'A', pluginId: 41, pluginType: 'MultibandCompressorPlugin',
+      parameterKey: 't', elementIndex: 2, normalized: 0.75 }
+  ]);
+
+  before[0].t = -30;
+  before[2].t = -15;
+  assert.deepEqual(plugin.bands.map(band => ({ ...band })), before);
+  assert.equal(crossoverUpdates, 0);
+  port.close();
+  plugin.cleanup();
+});
+
+test('a recreated IR Reverb reaches ready during host wet-level automation', async () => {
   const irId = 'aaaaaaaaaaaaaaaaaaaaaaaa';
   const entry = { irId, fileLabel: 'Room.wav', composition: 'single', channels: 1 };
-  const { context, hostCalls, node } = createNativePort();
+  const { context, hostCalls, node, port } = createNativePort();
   context.window.irLibraryService = {
     get(id) { return id === irId ? entry : null; },
     async resolveDecodedPcm() {
@@ -4567,8 +4659,16 @@ test('startup membership lets a recreated IR Reverb reach ready', async () => {
     },
     store: { async updateAnalysis() {} }
   };
+  let preparations = 0;
+  let signalPreparation;
+  const preparationStarted = new Promise(resolve => { signalPreparation = resolve; });
+  let releasePreparation;
+  const preparationGate = new Promise(resolve => { releasePreparation = resolve; });
   const workerClient = {
     async prepare(request) {
+      preparations += 1;
+      signalPreparation();
+      await preparationGate;
       return preparedIrResult({
         frames: request.channels[0].length,
         channels: request.channels.length,
@@ -4602,23 +4702,37 @@ test('startup membership lets a recreated IR Reverb reach ready', async () => {
   const startupMembership = new Map();
   context.plugin.setWasmAssetTargetResolver(plugin =>
     startupMembership.get(plugin.id) === plugin ? [node] : []);
-  vm.runInContext(
-    `this.rebuildPipeline = ({${source.slice(rebuildStart, rebuildEnd)}}).rebuildPipeline;`,
-    context
-  );
-  const manager = {
+  vm.runInContext(`this.Manager = class {
+    ${source.slice(rebuildStart, rebuildEnd)}
+    ${hostAutomationMethods}
+  };`, context);
+  const manager = Object.assign(new context.Manager(), {
     preserveReadyNativePipelineDuringStartup: true,
+    currentPipeline: 'A',
+    pipelineA: [context.plugin],
+    nativePort: port,
+    hostAutomationApplyDepth: 0,
     getCurrentPipeline: () => [context.plugin],
     seedRestoredAutomationBaseline() {},
     synchronizeNativeAssetMembership() {
       startupMembership.set(context.plugin.id, context.plugin);
     },
     dispatchEvent() {}
-  };
-  await context.rebuildPipeline.call(manager);
+  });
+  await manager.rebuildPipeline();
+  await preparationStarted;
+  for (const normalized of [0.6, 0.65, 0.7, 0.75]) {
+    manager.applyHostAutomationDelta({
+      pipeline: 'A', pluginId: 17, pluginType: 'IRReverbPlugin',
+      parameterKey: 'dw', elementIndex: 0, normalized
+    });
+  }
+  releasePreparation();
   assert.equal(await context.plugin._assetResolutionPromise, true);
   await new Promise(resolve => setTimeout(resolve, 0));
 
+  assert.equal(preparations, 1, 'wet-level automation must not restart IR preparation');
+  assert.equal(context.plugin.dw, -15, 'the final wet-level automation value must reach the editor');
   assert.equal(context.plugin._statusMessage, 'Room.wav is in use.');
   assert.deepEqual(hostCalls.map(call => call.type), [
     'pipeline/assetBegin',
@@ -4628,9 +4742,11 @@ test('startup membership lets a recreated IR Reverb reach ready', async () => {
   context.plugin.cleanup();
 });
 
-test('restoring a SoundFont selection stages its bank without creating an editor panel', async () => {
+test('SoundFont restores without a panel and output gain automation preserves a bank selection', async () => {
   const { context, hostCalls, node, port } = createNativePort();
   const sf = 'a'.repeat(24);
+  const nextSf = 'b'.repeat(24);
+  const preparations = [];
   const sfz = await readFile(path.join(projectRoot, 'external/effetune/plugins/sfz-instrument.js'), 'utf8');
   const soundFont = await readFile(path.join(projectRoot, 'external/effetune/plugins/others/soundfont_player.js'), 'utf8');
   const payload = new ArrayBuffer(104);
@@ -4640,8 +4756,9 @@ test('restoring a SoundFont selection stages its bank without creating an editor
   header.setUint32(36, SF2_TABLE_VERSION, true);
   header.setUint32(88, 2, true);
   context.window.sfzLibraryService = {
+    async list() { return []; },
     async prepare(id) {
-      assert.equal(id, sf);
+      preparations.push(id);
       return { format: 'sf2', name: 'Test bank', descriptor: { payload, footprintBytes: 4096,
         async sampleProviderFactory({ publish }) {
           return { samples: [{ sample: 0, frames: 1, channels: 1 }], close() {},
@@ -4650,7 +4767,9 @@ test('restoring a SoundFont selection stages its bank without creating an editor
       } };
     }
   };
-  vm.runInNewContext(`${pluginBaseSource}\n${sfz}\n${soundFont}\nthis.plugin = new SoundFontPlayerPlugin();`, context);
+  vm.runInNewContext(`${pluginBaseSource}\n${sfz}\n${soundFont}
+    this.plugin = new SoundFontPlayerPlugin();
+    this.Manager = class { ${hostAutomationMethods} };`, context);
   const { plugin } = context;
   plugin.id = 23;
   port.owner.nativeNode = node;
@@ -4662,6 +4781,22 @@ test('restoring a SoundFont selection stages its bank without creating an editor
   await Promise.all(port.assetOperations.values());
   assert.deepEqual(hostCalls.map(call => call.type).filter(type => type.startsWith('pipeline/asset')), ['pipeline/assetBegin', 'pipeline/assetChunk',
     'pipeline/assetPage', 'pipeline/assetCommit']);
+  assert.equal(plugin._wasmAssetStates.get(0) & 255, 3);
+
+  const manager = Object.assign(new context.Manager(), {
+    pipelineA: [plugin], nativePort: port, hostAutomationApplyDepth: 0
+  });
+  await plugin._selectBank(async () => {
+    manager.applyHostAutomationDelta({
+      pipeline: 'A', pluginId: 23, pluginType: 'SoundFontPlayerPlugin',
+      parameterKey: 'og', elementIndex: 0, normalized: 0.5
+    });
+    return { id: nextSf, name: 'Replacement bank' };
+  });
+  await Promise.all(port.assetOperations.values());
+  assert.equal(plugin.og, -24);
+  assert.equal(plugin.sf, nextSf, 'gain automation must not supersede an in-progress bank selection');
+  assert.deepEqual(preparations, [sf, nextSf]);
   assert.equal(plugin._wasmAssetStates.get(0) & 255, 3);
   port.close();
   plugin.cleanup();

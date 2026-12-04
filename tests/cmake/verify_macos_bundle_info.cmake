@@ -44,3 +44,11 @@ expect_plist_value(CFBundleName "${EXPECTED_EXECUTABLE}")
 expect_plist_value(CFBundleIdentifier "${EXPECTED_IDENTIFIER}")
 expect_plist_value(CFBundleVersion "${EXPECTED_VERSION}")
 expect_plist_value(CFBundleShortVersionString "${EXPECTED_VERSION}")
+
+execute_process(
+  COMMAND /usr/bin/codesign --verify --strict "${BUNDLE_PATH}"
+  RESULT_VARIABLE signature_result
+  ERROR_VARIABLE signature_error)
+if(NOT signature_result STREQUAL "0")
+  message(FATAL_ERROR "Invalid VST3 bundle signature: ${signature_error}")
+endif()

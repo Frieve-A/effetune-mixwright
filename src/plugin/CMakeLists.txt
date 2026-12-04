@@ -64,7 +64,20 @@ smtg_target_configure_version_file(effetune_plugin)
 set(effetune_bundle_resources
     "${CMAKE_BINARY_DIR}/VST3/$<CONFIG>/${EFFETUNE_PLUGIN_PACKAGE_NAME}.vst3/Contents/Resources")
 set(effetune_bundle_asset_stamp "${effetune_bundle_resources}/.webview-assets.stamp")
+if(APPLE)
+  # Resource-only rebuilds do not relink the plug-in. Sign the finished bundle,
+  # and remove the build marker first so a failed signing step is retried.
+  set(effetune_bundle_asset_stamp "${CMAKE_CURRENT_BINARY_DIR}/vst3-bundle-$<CONFIG>.stamp")
+  set(effetune_bundle_asset_byproducts BYPRODUCTS "${effetune_bundle_resources}/webview/effetune.html")
+  set(effetune_bundle_prepare
+    COMMAND "${CMAKE_COMMAND}" -E rm -f
+            "${effetune_bundle_asset_stamp}" "${effetune_bundle_resources}/.webview-assets.stamp")
+  set(effetune_bundle_sign
+    COMMAND /usr/bin/codesign --force --sign - "$<TARGET_BUNDLE_DIR:effetune_plugin>")
+endif()
 add_custom_command(OUTPUT "${effetune_bundle_asset_stamp}"
+  ${effetune_bundle_asset_byproducts}
+  ${effetune_bundle_prepare}
   COMMAND "${CMAKE_COMMAND}" -E rm -rf "${effetune_bundle_resources}/webview"
   COMMAND "${CMAKE_COMMAND}" -E make_directory
           "${effetune_bundle_resources}/webview"
@@ -74,12 +87,14 @@ add_custom_command(OUTPUT "${effetune_bundle_asset_stamp}"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different
           "${PROJECT_SOURCE_DIR}/THIRD-PARTY-NOTICES.txt"
           "${effetune_bundle_resources}/THIRD-PARTY-NOTICES.txt"
+  ${effetune_bundle_sign}
   COMMAND "${CMAKE_COMMAND}" -E touch "${effetune_bundle_asset_stamp}"
   DEPENDS
     effetune_plugin
     "${effetune_webview_assets}/.stamp"
     "${PROJECT_SOURCE_DIR}/THIRD-PARTY-NOTICES.txt"
-  COMMENT "Copying EffeTune WebView assets into the VST3 bundle")
+  COMMENT "Copying EffeTune WebView assets into the VST3 bundle"
+  VERBATIM)
 add_custom_target(effetune_plugin_bundle_assets ALL DEPENDS "${effetune_bundle_asset_stamp}")
 add_dependencies(effetune_plugin_bundle_assets effetune_plugin)
 

@@ -4,6 +4,8 @@
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 
+#include "../../src/plugin/editor_size.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -330,6 +332,43 @@ id runEditorScript(WKWebView *webView, NSString *script) {
   return result;
 }
 
+void verifyEditorSizing(NSView *editor, WKWebView *webView) {
+  using effetune::vst::plugin::kDefaultEditorWidth;
+  const CGFloat defaultWidth = kDefaultEditorWidth;
+  NSScreen *screen = NSScreen.mainScreen;
+  const CGFloat expectedWidth = screen ? std::min(defaultWidth, std::round(screen.visibleFrame.size.width))
+                                        : defaultWidth;
+  require(editor.frame.size.width == expectedWidth,
+          "The AU Cocoa editor used a narrow host hint as its initial width");
+  const auto checkColumnsFit = [&] {
+    NSString *script = [NSString stringWithUTF8String:R"JS(
+      for (let attempt = 0; !window.app?.initialized && attempt < 100; ++attempt)
+        await new Promise(resolve => setTimeout(resolve, 20));
+      const sidebar = document.getElementById('pluginList')?.getBoundingClientRect();
+      const column = document.querySelector('.pipeline-column')?.getBoundingClientRect();
+      const viewportWidth = document.documentElement.clientWidth;
+      return { fits: !!sidebar && !!column && sidebar.width > 0 && sidebar.left >= -1 &&
+               column.width > 0 && column.right <= viewportWidth + 1,
+               sidebarRight: sidebar?.right, columnRight: column?.right, viewportWidth };
+    )JS"];
+    NSDictionary *result = runEditorScript(webView, script);
+    if (![result[@"fits"] isEqualToNumber:@YES]) {
+      throw std::runtime_error(std::string("The effect list and first column must fit: ") +
+                               [[result description] UTF8String]);
+    }
+  };
+  checkColumnsFit();
+  const auto resize = [&](const NSSize size) {
+    [editor setFrameSize:size];
+    require(NSEqualSizes(webView.frame.size, size),
+            "The AU WebView did not resize with its Cocoa editor");
+    checkColumnsFit();
+  };
+  resize(NSMakeSize(960, 560));
+  resize(NSMakeSize(defaultWidth, 700));
+  require(webView.pageZoom == 1, "The AU editor did not restore full-size content");
+}
+
 void verifyTransportPosition(AudioUnit unit, WKWebView *webView, Float64 &sampleTime) {
   HostCallbackInfo callbacks{};
   callbacks.beatAndTempoProc = [](void *, Float64 *beat, Float64 *tempo) -> OSStatus {
@@ -607,6 +646,7 @@ void verifyComponent(const char *path) {
   @autoreleasepool {
     __attribute__((objc_precise_lifetime)) NSView *effectEditor = openEditor(effect.handle, url);
     WKWebView *effectWebView = editorWebView(effectEditor);
+    verifyEditorSizing(effectEditor, effectWebView);
     verifyTransportPosition(effect.handle, effectWebView, sampleTime);
     verifyReentrantListener(effect.handle, effectWebView);
     verifyGestureReadback(effect.handle, effectWebView);

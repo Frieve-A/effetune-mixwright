@@ -10618,6 +10618,99 @@ void testStructuredParameterShapeChangeRebuildsTheRuntime() {
          "terminate the structured parameter-shape test");
 }
 
+void testHostedNodesStayDeletableAcrossSavedStateAndHistory() {
+  auto processor = std::make_unique<EffeTuneProcessor>();
+  expect(processor->initialize(nullptr) == kResultOk, "initialize hosted-node state test");
+  auto processSetup = setup(48000.0, 64);
+  expect(processor->setupProcessing(processSetup) == kResultOk, "prepare hosted-node state test");
+
+  std::string legacyState =
+      R"({"pipelineA":[)"
+      R"({"id":70,"type":"Vst3Plugin","name":"VST 3","unknown":true,"parameters":{"st":"AP8="}},)"
+      R"({"id":71,"type":"FuturePlugin","name":"Future Effect","unknown":true,"parameters":{"opaque":42}},)"
+      R"({"id":72,"type":"AuPlugin","name":"Audio Unit","unknown":true,"parameters":{"st":"AQI="}}]})";
+  ResizableMemoryIBStream legacy(legacyState.size());
+  int32 bytesWritten = 0;
+  expect(legacy.write(legacyState.data(), static_cast<int32>(legacyState.size()), &bytesWritten) ==
+             kResultOk && bytesWritten == static_cast<int32>(legacyState.size()),
+         "write the old hosted-node state chunk");
+  legacy.rewind();
+  expect(processor->setState(&legacy) == kResultOk, "load the saved hosted nodes");
+
+  const auto save = [](EffeTuneProcessor &target, ResizableMemoryIBStream &stream) {
+    expect(target.getState(&stream) == kResultOk, "save hosted-node state");
+    return choc::json::parse(std::string{
+        static_cast<const char *>(stream.getData()), stream.getCursor()});
+  };
+  const auto assertOnlyFuture = [](const choc::value::Value &document) {
+    const auto pipeline = document["pipelineA"];
+    expect(pipeline.size() == 1 && pipeline[0]["id"].getWithDefault<int>(0) == 71 &&
+               pipeline[0]["unknown"].getWithDefault<bool>(false) &&
+               pipeline[0]["parameters"]["opaque"].getWithDefault<int>(0) == 42,
+           "retain the opaque future node without resurrecting either deleted hosted node");
+  };
+  ResizableMemoryIBStream migrated;
+  const auto restored = save(*processor, migrated);
+  const auto restoredPipeline = restored["pipelineA"];
+  expect(restoredPipeline.size() == 3 &&
+             !restoredPipeline[0]["unknown"].getWithDefault<bool>(false) &&
+             restoredPipeline[1]["unknown"].getWithDefault<bool>(false) &&
+             !restoredPipeline[2]["unknown"].getWithDefault<bool>(false),
+         "only the future node stays marked unknown when decoding an older save");
+
+  const auto startPage = [](EffeTuneProcessor &target) {
+    const auto info = choc::json::parse(target.handleUiMessage(
+        R"({"type":"host/getInfo","payload":{"startup":true}})"));
+    expect(info["stateReplacementPending"].getWithDefault<bool>(false),
+           "authorize the replacement editor page");
+  };
+  const std::string hostedNodes =
+      R"([{"id":70,"type":"Vst3Plugin","name":"VST 3"},)"
+      R"({"id":72,"type":"AuPlugin","name":"Audio Unit"}])";
+  constexpr auto emptyRebuild = R"({"type":"pipeline/rebuild","payload":{"pipeline":"A","plugins":[]}})";
+  startPage(*processor);
+  const auto replacement = choc::json::parse(processor->handleUiMessage(
+      R"({"type":"pipeline/rebuild","payload":{"pipeline":"A","plugins":)" + hostedNodes + "}}"));
+  expect(replacement["ok"].getWithDefault<bool>(false) &&
+             replacement["skippedUnsupported"].getWithDefault<bool>(false) &&
+             findExecutionState(replacement, 70)["reason"].getWithDefault<std::string>({}) == "wasmUnavailable" &&
+             findExecutionState(replacement, 72)["reason"].getWithDefault<std::string>({}) == "wasmUnavailable",
+         "both hosted nodes remain visible but bypassed after editor startup");
+
+  const auto deleted = choc::json::parse(processor->handleUiMessage(emptyRebuild));
+  expect(deleted["ok"].getWithDefault<bool>(false), "apply a rebuild deleting the hosted nodes");
+  ResizableMemoryIBStream afterDelete;
+  assertOnlyFuture(save(*processor, afterDelete));
+
+  const auto restoreHistory = [&](const std::string &nodes) {
+    const auto result = choc::json::parse(processor->handleUiMessage(
+        R"({"type":"pipeline/restoreHistory","payload":{"pipelineA":)" + nodes + "}}"));
+    expect(result["ok"].getWithDefault<bool>(false), "apply the hosted-node history image");
+    return result;
+  };
+  const auto undone = restoreHistory(hostedNodes);
+  expect(undone["skippedUnsupported"].getWithDefault<bool>(false) &&
+             savedPluginStringParameter(*processor, 70, "st") == "AP8=" &&
+             savedPluginStringParameter(*processor, 72, "st") == "AQI=",
+         "undo restores both bypassed hosted nodes with their opaque state bodies");
+  (void)restoreHistory("[]");
+  ResizableMemoryIBStream deletedState;
+  assertOnlyFuture(save(*processor, deletedState));
+  expect(processor->terminate() == kResultOk, "terminate the saved hosted-node session");
+
+  auto reopened = std::make_unique<EffeTuneProcessor>();
+  expect(reopened->initialize(nullptr) == kResultOk, "initialize a new processor for the saved project");
+  expect(reopened->setupProcessing(processSetup) == kResultOk, "prepare the reopened project");
+  deletedState.rewind();
+  expect(reopened->setState(&deletedState) == kResultOk, "reopen the project after deletion");
+  startPage(*reopened);
+  const auto reopenedImage = choc::json::parse(reopened->handleUiMessage(emptyRebuild));
+  expect(reopenedImage["ok"].getWithDefault<bool>(false), "finish the reopened editor startup");
+  ResizableMemoryIBStream reopenedState;
+  assertOnlyFuture(save(*reopened, reopenedState));
+  expect(reopened->terminate() == kResultOk, "terminate the reopened hosted-node state test");
+}
+
 // A bulk request owns the state/page generation in which it entered the
 // bridge. Both routes decode before their control transaction, so setState()
 // and a complete replacement page can otherwise pass them while they wait and
@@ -12214,6 +12307,7 @@ int main() {
     testSteppedIntegerAutomationMatchesStateTextAndAudio();
     testInvalidStatePipelineNeverReplacesTheAuthority();
     testStructuredParameterShapeChangeRebuildsTheRuntime();
+    testHostedNodesStayDeletableAcrossSavedStateAndHistory();
     testStaleBulkRequestsCannotCrossStateReplacement();
     testStalePluginUpdateCannotOverwritePendingStateReplacement();
     testSetParamNormalizedAloneReachesTheSavedState();

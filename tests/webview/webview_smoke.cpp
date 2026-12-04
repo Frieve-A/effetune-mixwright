@@ -37,6 +37,43 @@ constexpr DWORD kCompletionTimeoutMs = static_cast<DWORD>(
 constexpr DWORD kProcessExitTimeoutMs = static_cast<DWORD>(
     std::chrono::duration_cast<std::chrono::milliseconds>(kProcessExitTimeout).count());
 
+void pumpMessages() {
+  MSG message{};
+  while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE) != 0) {
+    TranslateMessage(&message);
+    DispatchMessageW(&message);
+  }
+}
+
+bool evaluateWebView(effetune::vst::WebViewHost &webView, std::string script,
+                     std::string &result, const std::chrono::milliseconds timeout = kCompletionTimeout) {
+  struct Evaluation {
+    std::atomic_bool complete{false};
+    std::string error;
+    std::string result;
+  };
+  // WebView2 can deliver a completion after the test stops waiting for it.
+  const auto evaluation = std::make_shared<Evaluation>();
+  if (!webView.evaluate(std::move(script), [evaluation](std::string error, std::string value) {
+        evaluation->error = std::move(error);
+        evaluation->result = std::move(value);
+        evaluation->complete.store(true, std::memory_order_release);
+      })) {
+    return false;
+  }
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (!evaluation->complete.load(std::memory_order_acquire) &&
+         std::chrono::steady_clock::now() < deadline) {
+    pumpMessages();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  if (!evaluation->complete.load(std::memory_order_acquire)) {
+    return false;
+  }
+  result = std::move(evaluation->result);
+  return evaluation->error.empty();
+}
+
 class ScopedWebViewProfile {
 public:
   ScopedWebViewProfile() {
@@ -443,9 +480,15 @@ struct SmokeState {
   std::atomic_bool pipelineStateRead{false};
   std::atomic_uint32_t spectrumPluginId{0};
   std::atomic_uint32_t spectrumMode{0};
+  std::string irProjectState;
 };
 
 [[nodiscard]] std::string responseFor(const std::string_view request, SmokeState &state) {
+  if (request.find("test/stageIrProject") != std::string_view::npos) {
+    const auto message = choc::json::parse(request);
+    state.irProjectState = choc::json::toString(message["payload"]);
+    return R"({"ok":true})";
+  }
   if (request.find("test/distortionMeasurement") != std::string_view::npos) {
     if (state.distortionMeasurement.empty()) return R"({"ok":true})";
     std::error_code error;
@@ -509,6 +552,8 @@ struct SmokeState {
   if (request.find("storage/readFile") != std::string_view::npos) {
     if (request.find("pipeline-state.json") != std::string_view::npos) {
       state.pipelineStateRead.store(true, std::memory_order_release);
+      if (!state.irProjectState.empty())
+        return choc::json::toString(choc::json::create("ok", true, "success", true, "content", state.irProjectState));
       return R"({"ok":true,"success":true,"content":"{\"pipelineA\":[{\"id\":4243,\"name\":\"AM Radio Simulator\",\"enabled\":true,\"parameters\":{}}],\"pipelineB\":[{\"name\":\"UnavailableFutureEffect\",\"enabled\":true,\"parameters\":{\"future\":1}}],\"currentPipeline\":\"A\"}"})";
     }
     return R"({"ok":true,"success":false,"content":"{}"})";
@@ -546,6 +591,12 @@ struct SmokeState {
   if (request.find("telemetry/discard") != std::string_view::npos) {
     state.telemetryDiscardCalls.fetch_add(1, std::memory_order_relaxed);
     return R"({"ok":true})";
+  }
+  if (request.find("pipeline/assetCommit") != std::string_view::npos) {
+    return R"({"ok":true,"state":2})";
+  }
+  if (request.find("pipeline/assetState") != std::string_view::npos) {
+    return R"({"ok":true,"state":3})";
   }
   if (request.find("pipeline/rebuild") != std::string_view::npos) {
     state.pipelineRebuildCalls.fetch_add(1, std::memory_order_relaxed);
@@ -725,30 +776,12 @@ struct SmokeState {
     bool attached = webView.attach(&owner, parent,
         effetune::vst::plugin::kDefaultEditorWidth, effetune::vst::plugin::kDefaultEditorHeight);
     ShowWindow(parent, SW_SHOWNOACTIVATE);
-    const auto pumpMessages = [] {
-      MSG message{};
-      while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE) != 0) {
-        TranslateMessage(&message); DispatchMessageW(&message);
-      }
-    };
-    const auto evaluate = [&](const std::string &script, std::string &result) {
-      std::atomic_bool complete{false};
-      std::string evaluationError;
-      if (!webView.evaluate(script, [&](std::string failure, std::string value) {
-            evaluationError = std::move(failure); result = std::move(value); complete.store(true);
-          })) return false;
-      const auto deadline = std::chrono::steady_clock::now() + kCompletionTimeout;
-      while (!complete.load() && std::chrono::steady_clock::now() < deadline) {
-        pumpMessages(); std::this_thread::sleep_for(std::chrono::milliseconds(5));
-      }
-      return complete.load() && evaluationError.empty();
-    };
     std::string result;
     choc::value::Value snapshot;
     const auto deadline = std::chrono::steady_clock::now() + kCompletionTimeout;
     while (attached && std::chrono::steady_clock::now() < deadline) {
       pumpMessages();
-      if (evaluate(
+      if (evaluateWebView(webView,
           "(() => { const probe = window.__visualizerStartupProbe; if (!probe) return null; "
           "probe.pump(); return probe.snapshot(); })()", result)) {
         // A ready WebView can still be on the blank document before the probe
@@ -1097,7 +1130,11 @@ int main(const int argc, char **argv) {
   bool languageChangedImmediately = false;
   bool measurementImportAvailable = false;
   std::string measurementImportDiagnostics;
+  bool lateEvaluationIsolated = false;
   bool upstream213IntegrationValid = false;
+  bool irReverbReady = false;
+  bool reopenedIrReverbReady = false;
+  std::string irReverbDiagnostics;
   std::string upstream213IntegrationDiagnostics;
   bool aboutNoticesReachable = false;
   bool externalLinksRouted = false;
@@ -1178,31 +1215,8 @@ int main(const int argc, char **argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
 
-      auto pumpMessages = [] {
-        MSG message{};
-        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE) != 0) {
-          TranslateMessage(&message);
-          DispatchMessageW(&message);
-        }
-      };
       auto evaluate = [&](std::string script, std::string &result) {
-        std::atomic_bool complete{false};
-        std::string error;
-        if (!webView.evaluate(std::move(script), [&](std::string callbackError,
-                                                     std::string callbackResult) {
-              error = std::move(callbackError);
-              result = std::move(callbackResult);
-              complete.store(true, std::memory_order_release);
-            })) {
-          return false;
-        }
-        const auto evaluateDeadline = std::chrono::steady_clock::now() + kCompletionTimeout;
-        while (!complete.load(std::memory_order_acquire) &&
-               std::chrono::steady_clock::now() < evaluateDeadline) {
-          pumpMessages();
-          std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-        return complete.load(std::memory_order_acquire) && error.empty();
+        return evaluateWebView(webView, std::move(script), result);
       };
       auto waitForJavascript = [&](const std::string &expression,
                                    const std::chrono::seconds timeout) {
@@ -1235,6 +1249,12 @@ int main(const int argc, char **argv) {
         isolatedWebOrigin = evaluate(
             "window.location.origin === 'https://effetune-mixwright.localhost'",
             ignored) && ignored == "true";
+        std::string timedOutResult = "unchanged";
+        lateEvaluationIsolated = !evaluateWebView(
+            webView, "window.__vstLateEvaluation = true", timedOutResult,
+            std::chrono::milliseconds::zero()) &&
+            waitForJavascript("window.__vstLateEvaluation === true", kCompletionTimeout) &&
+            timedOutResult == "unchanged";
         webView.serviceInitialisation();
         editorReportedReady =
             webView.status() == effetune::vst::WebViewStatus::ready;
@@ -1902,6 +1922,84 @@ int main(const int argc, char **argv) {
                    "details: window.__vstMeasurementImportDiagnostics })",
                    measurementImportDiagnostics);
         }
+        const auto irReverbStarted = languageFixtureReady && evaluate(R"JS(
+          (() => {
+            void (async () => {
+              const manager = window.audioManager;
+              const originalPipeline = manager.getCurrentPipeline();
+              let plugin = window.pluginManager.createPlugin('IR Reverb');
+              let panel = plugin.createUI();
+              let result;
+              try {
+                manager.updateCurrentPipeline([plugin]);
+                if (await manager.rebuildPipeline()) throw new Error('IR pipeline rebuild failed');
+                plugin.setParameters({ cr: 'half', dc: true });
+                const frames = 106080;
+                const channels = 4;
+                const frameBytes = channels * 2;
+                const buffer = new ArrayBuffer(44 + frames * frameBytes);
+                const bytes = new Uint8Array(buffer);
+                const header = new DataView(buffer);
+                for (const [offset, text] of [[0, 'RIFF'], [8, 'WAVEfmt '], [36, 'data']])
+                  bytes.set(new TextEncoder().encode(text), offset);
+                header.setUint32(4, buffer.byteLength - 8, true);
+                header.setUint32(16, 16, true);
+                header.setUint16(20, 1, true);
+                header.setUint16(22, channels, true);
+                header.setUint32(24, 48000, true);
+                header.setUint32(28, 48000 * frameBytes, true);
+                header.setUint16(32, frameBytes, true);
+                header.setUint16(34, 16, true);
+                header.setUint32(40, frames * frameBytes, true);
+                for (let channel = 0; channel < channels; channel++) {
+                  header.setInt16(44 + channel * 2, 24000, true);
+                  header.setInt16(44 + (128 + channel) * frameBytes + channel * 2, 4000, true);
+                }
+                if (!await plugin.importFiles([new File([buffer], 'Mixwright regression IR.wav', { type: 'audio/wav' })]))
+                  throw new Error('IR import failed');
+                const expectReady = async stage => {
+                  const status = panel.querySelector('.ir-reverb-status');
+                  const metadata = panel.querySelector('.ir-reverb-metadata');
+                  const deadline = Date.now() + 15000;
+                  while (status.dataset.state !== 'ready' && Date.now() < deadline)
+                    await new Promise(resolve => setTimeout(resolve, 10));
+                  if (status.dataset.state !== 'ready' || !status.textContent.includes('Mixwright regression IR.wav') ||
+                      !metadata.textContent.includes('4 ch') || !plugin.getEdcGraphData())
+                    throw new Error(`${stage}: ${status.textContent} / ${metadata.textContent}`);
+                };
+                await expectReady('Import');
+                const saved = plugin.getSerializableParameters();
+                if (!await window.pipelineManager.presetManager.loadPreset({
+                  name: 'IR regression preset',
+                  pipeline: [{ name: 'IR Reverb', enabled: true, parameters: { ...saved, _uiCollapsed: true } }]
+                })) throw new Error('IR preset load failed');
+                plugin = manager.getCurrentPipeline().find(effect => effect.name === 'IR Reverb');
+                panel = document.querySelector(`.pipeline-item[data-plugin-id="${plugin.id}"]`);
+                panel.querySelector('.plugin-name').click();
+                await expectReady('Preset restore');
+                window.__vstIrProject = { pipelineA: [{
+                  id: plugin.id, name: 'IR Reverb', enabled: true,
+                  parameters: { ...plugin.getSerializableParameters(), _uiCollapsed: true }
+                }], pipelineB: null, currentPipeline: 'A' };
+                result = 'ready';
+              } catch (error) {
+                result = `${error.message} / ${plugin._statusMessage} / ${plugin._metadataText}`;
+              } finally {
+                plugin.cleanup();
+                manager.updateCurrentPipeline(originalPipeline);
+                window.uiManager.updatePipelineUI(true);
+                await manager.rebuildPipeline();
+              }
+              window.__vstIrReverbResult = result;
+            })().catch(error => { window.__vstIrReverbResult = error.message; });
+            return true;
+          })()
+        )JS", ignored) && ignored == "true";
+        irReverbReady = irReverbStarted && waitForJavascript("!!window.__vstIrReverbResult",
+            kCompletionTimeout) && evaluate("window.__vstIrReverbResult === 'ready'", ignored) &&
+            ignored == "true";
+        if (!irReverbReady)
+          evaluate("String(window.__vstIrReverbResult)", irReverbDiagnostics);
         const auto upstream213FixtureStarted = languageFixtureReady && evaluate(R"JS(
           (() => {
             window.__vstUpstream213Ready = false;
@@ -2358,6 +2456,27 @@ int main(const int argc, char **argv) {
 
         const auto markerInstalled = evaluate(
             "window.__vstReattachMarker = 'preserved'; true", ignored) && ignored == "true";
+        const auto irProjectStaged = irReverbReady && evaluate(
+            "void window.__effetuneHostCall('test/stageIrProject', window.__vstIrProject)"
+            ".then(result => { window.__vstIrProjectStaged = result.ok; }); true",
+            ignored) && ignored == "true" && waitForJavascript(
+                "window.__vstIrProjectStaged === true", kCompletionTimeout);
+        const auto checkRestoredIr = [&]() {
+          const auto panelOpened = evaluate(
+              "(() => { const item = [...document.querySelectorAll('.pipeline-item')].find("
+              "candidate => candidate.querySelector('.plugin-name')?.textContent === 'IR Reverb'); "
+              "item?.querySelector('.plugin-name').click(); return !!item; })()", ignored);
+          const auto ready = panelOpened && ignored == "true" && waitForJavascript(
+              "document.querySelector('.ir-reverb-status')?.dataset.state === 'ready' && "
+              "document.querySelector('.ir-reverb-metadata')?.textContent.includes('Mixwright regression IR.wav') && "
+              "!!window.audioManager.getCurrentPipeline().find(plugin => plugin.name === 'IR Reverb')?.getEdcGraphData()",
+              kCompletionTimeout);
+          if (!ready)
+            evaluate("JSON.stringify({ status: document.querySelector('.ir-reverb-status')?.textContent, "
+                     "metadata: document.querySelector('.ir-reverb-metadata')?.textContent })",
+                     irReverbDiagnostics);
+          return ready;
+        };
         const auto hostInfoCallsBeforeReattach =
             smokeState.hostInfoCalls.load(std::memory_order_relaxed);
         const auto rebuildCallsBeforeReattach =
@@ -2367,6 +2486,7 @@ int main(const int argc, char **argv) {
             replacementParent != nullptr && replacementParent != parent;
         smokeState.pipelineStateRead.store(false, std::memory_order_release);
         webView.detach(&firstEditorOwner);
+        smokeState.engineSampleRate.store(44100, std::memory_order_relaxed);
         editorOwnershipRespected = !webView.isAttachedTo(&firstEditorOwner) &&
             editorOwnershipRespected;
         DestroyWindow(parent);
@@ -2392,6 +2512,9 @@ int main(const int argc, char **argv) {
                   hostInfoCallsBeforeReattach &&
               smokeState.pipelineRebuildCalls.load(std::memory_order_relaxed) ==
                   rebuildCallsBeforeReattach;
+          if (reattachedWithFreshWebView && irProjectStaged) {
+            reopenedIrReverbReady = checkRestoredIr();
+          }
         }
 
         if (reattachedWithFreshWebView) {
@@ -2466,6 +2589,18 @@ int main(const int argc, char **argv) {
                     "window.app?.initialized === true && "
                     "Object.keys(window.pluginManager?.pluginClasses || {}).length >= 60",
                     kCompletionTimeout);
+            if (reopenedReadyEditorWasRebuilt && reopenedIrReverbReady) {
+              reopenedIrReverbReady = checkRestoredIr();
+              for (auto attempt = 0; attempt < 3 && reopenedIrReverbReady; ++attempt) {
+                webView.detach(activeEditorOwner);
+                reopenedIrReverbReady = webView.attach(
+                    activeEditorOwner, parent,
+                    effetune::vst::plugin::kDefaultEditorWidth,
+                    effetune::vst::plugin::kDefaultEditorHeight) &&
+                    waitForJavascript("window.app?.initialized === true", kCompletionTimeout) &&
+                    checkRestoredIr();
+              }
+            }
           }
         }
       }
@@ -2553,35 +2688,18 @@ int main(const int argc, char **argv) {
                 effetune::vst::plugin::kDefaultEditorWidth,
                 effetune::vst::plugin::kDefaultEditorHeight)) {
           ShowWindow(parent, SW_SHOWNOACTIVATE);
-          std::atomic_bool fallbackEvaluationPending{false};
           const auto deadline =
               std::chrono::steady_clock::now() + kCompletionTimeout;
-          auto nextFallbackEvaluation =
-              std::chrono::steady_clock::now() + std::chrono::seconds(1);
           while (!missingResourceGuidanceShown &&
                  std::chrono::steady_clock::now() < deadline) {
-            MSG message{};
-            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE) != 0) {
-              TranslateMessage(&message);
-              DispatchMessageW(&message);
-            }
-            if (std::chrono::steady_clock::now() >= nextFallbackEvaluation &&
-                !fallbackEvaluationPending.exchange(true, std::memory_order_acq_rel)) {
-              if (!fallbackWebView.evaluate(
-                      "document.documentElement.dataset.effetuneLoadError === "
-                      "'missing-assets' && document.body?.innerText.includes("
-                      "'Reinstall the complete EffeTune Mixwright plug-in bundle')",
-                      [&](std::string error, std::string result) {
-                        missingResourceGuidanceShown =
-                            error.empty() && result == "true";
-                        fallbackEvaluationPending.store(false,
-                                                        std::memory_order_release);
-                      })) {
-                fallbackEvaluationPending.store(false, std::memory_order_release);
-              }
-              nextFallbackEvaluation =
-                  std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
-            }
+            std::string result;
+            missingResourceGuidanceShown = evaluateWebView(
+                fallbackWebView,
+                "document.documentElement.dataset.effetuneLoadError === "
+                "'missing-assets' && document.body?.innerText.includes("
+                "'Reinstall the complete EffeTune Mixwright plug-in bundle')",
+                result) && result == "true";
+            pumpMessages();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
           }
           fallbackWebView.detach(&fallbackOwner);
@@ -2968,6 +3086,15 @@ int main(const int argc, char **argv) {
   if (!upstream213IntegrationValid) {
     std::cerr << "SFZ browser bank import/preparation/deletion or Guitar Visualizer integration failed: "
               << upstream213IntegrationDiagnostics << '\n';
+    return 1;
+  }
+  if (!irReverbReady || !reopenedIrReverbReady) {
+    std::cerr << "IR Reverb did not show its ready status and impulse response: "
+              << irReverbDiagnostics << '\n';
+    return 1;
+  }
+  if (!lateEvaluationIsolated) {
+    std::cerr << "A late WebView evaluation interfered with a subsequent result\n";
     return 1;
   }
   if (!aboutNoticesReachable) {

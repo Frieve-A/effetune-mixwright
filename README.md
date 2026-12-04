@@ -202,6 +202,8 @@ choose **Import...** beside its measurement list. The effect selects the importe
 For **Headphone EQ**, search the official AutoEQ catalog, paste an official AutoEQ link, or use
 **Load Measurement** and **Load Target** to open CSV or text files. To use a measurement from
 another site, download the file first and open it with **Load Measurement**.
+Use **Add Measurement** to combine files, then choose **Load Target** on any row missing a
+target so all measurements contribute equally to the correction.
 
 ## Headless Processing
 

@@ -298,13 +298,24 @@ if (distortion.split(requestTime).length !== 2) throw new Error('Unable to locat
 await writeFile(distortionPath, distortion.replace(requestTime, ''), 'utf8');
 const headphonePath = path.join(output, 'plugins', 'eq', 'headphone_eq.js');
 const headphone = await readText(headphonePath);
-const loadHeadphoneUrl = '    const load = ++this._measurementLoad;';
-if (headphone.split(loadHeadphoneUrl).length !== 2) throw new Error('Unable to locate the Headphone EQ download');
+const loadHeadphoneUrl = '    const raw = address.href;';
+const headphoneSearchPlaceholder = 'Search headphones or paste a measurement URL';
+const headphoneSearchRecovery = 'paste a measurement URL, or load a file';
+const validateHeadphoneSelection = '    if (saved !== undefined && (!rows.length || !Array.from(rows).every(Boolean) ||';
+if (headphone.split(loadHeadphoneUrl).length !== 2 ||
+    headphone.split(headphoneSearchPlaceholder).length !== 2 ||
+    !headphone.includes(headphoneSearchRecovery) ||
+    headphone.split(validateHeadphoneSelection).length !== 2) {
+  throw new Error('Unable to adapt Headphone EQ links or selection validation');
+}
 await writeFile(headphonePath, headphone
-  .replace('Search headphones (AutoEQ) or paste a URL', 'Search headphones or paste an AutoEQ link')
-  .replace('or paste a link to a measurement file', 'or paste an official AutoEQ link. For other sources, use Load Measurement')
+  .replace(headphoneSearchPlaceholder, 'Search headphones or paste an AutoEQ link')
+  .replaceAll(headphoneSearchRecovery, 'paste an official AutoEQ link, or choose Load Measurement')
+  .replace(validateHeadphoneSelection,
+    `    const hasSavedSelection = saved !== undefined && !(Array.isArray(saved) && saved.length === 0);
+${validateHeadphoneSelection.replace('saved !== undefined', 'hasSavedSelection')}`)
   .replace(loadHeadphoneUrl, `${loadHeadphoneUrl}
-    if (!url.startsWith('https://raw.githubusercontent.com/jaakkopasanen/AutoEq/')) {
+    if (!raw.startsWith('https://raw.githubusercontent.com/jaakkopasanen/AutoEq/')) {
       this._setStatus('For measurements outside the AutoEQ project, download the file and choose Load Measurement.', 'error');
       this._renderStatus();
       return false;
@@ -784,14 +795,34 @@ await writeFile(pluginManagerPath, pluginManager, 'utf8');
 
 const historyPath = path.join(output, 'js', 'ui', 'pipeline', 'history-manager.js');
 let history = await readText(historyPath);
+const historyClass = 'export class HistoryManager {';
 const historySerialization =
-  `this.pipelineManager.core.getSerializablePluginState(plugin, true, false, false)`;
-const historySerializationMatches = history.split(historySerialization).length - 1;
-if (historySerializationMatches !== 1) {
-  throw new Error(`Expected one shared history serialization site, found ${historySerializationMatches}`);
+  `        // Undo copies keep only the hosted plug-in body hash; the plug-in restores the body from it.
+        return omitStateBody(this.pipelineManager.core.getSerializablePluginState(plugin, true, false, false));`;
+const historyApply = 'applySerializedState(plugin, pluginState);';
+if (history.split(historyClass).length !== 2 ||
+    history.split(historySerialization).length !== 2 ||
+    history.split(historyApply).length !== 4) {
+  throw new Error('Unable to locate shared history serialization and state application');
 }
-history = history.replaceAll(historySerialization,
-  `({ ...${historySerialization}, id: plugin.id })`);
+history = history.replace(historyClass, `// Keep hosted bodies for as long as their snapshots are reachable.
+// Snapshot equality compares the compact state and its body hash.
+const hostedHistoryBodies = new WeakMap();
+
+function applyHistoryPluginState(plugin, state) {
+    const body = hostedHistoryBodies.get(state);
+    applySerializedState(plugin, body === undefined ? state : { ...state, st: body });
+}
+
+${historyClass}`)
+  .replace(historySerialization, `        const state = {
+            ...this.pipelineManager.core.getSerializablePluginState(plugin, true, false, false),
+            id: plugin.id
+        };
+        const snapshot = omitStateBody(state);
+        if (snapshot !== state) hostedHistoryBodies.set(snapshot, plugin.st ?? state.st);
+        return snapshot;`)
+  .replaceAll(historyApply, 'applyHistoryPluginState(plugin, pluginState);');
 const historyCreate =
   `const plugin = this.pipelineManager.pluginManager.createPlugin(pluginState.nm);`;
 const historyCreateMatches = history.split(historyCreate).length - 1;
@@ -1308,17 +1339,18 @@ await writeFile(mobileNavPath, mobileNav.replace(mobileFeatureReturnImport, '')
 
 const assetBrowserPath = path.join(output, 'js', 'ui', 'asset-library-browser.js');
 let assetBrowser = await readText(assetBrowserPath);
-for (const integration of [
-  "import { isAndroidHost } from '../android/bridge.js';\n",
-  "import { selectAndroidFolderFiles } from '../android/folder-import.js';\n",
-  `    if (isAndroidHost()) {
+for (const [integration, replacement] of [
+  ["import { holdAndroidScreenOn, isAndroidHost, withAndroidScreenOn } from '../android/bridge.js';\n",
+    'const holdAndroidScreenOn = () => () => {};\nconst withAndroidScreenOn = operation => operation();\n'],
+  ["import { selectAndroidFolderFiles } from '../android/folder-import.js';\n", ''],
+  [`    if (isAndroidHost()) {
       await runImport(async options => service.importFiles(await selectAndroidFolderFiles(options), options), true);
       return;
     }
-`
+`, '']
 ]) {
   if (assetBrowser.split(integration).length !== 2) throw new Error('Unable to locate the Android asset folder picker');
-  assetBrowser = assetBrowser.replace(integration, '');
+  assetBrowser = assetBrowser.replace(integration, replacement);
 }
 await writeFile(assetBrowserPath, assetBrowser, 'utf8');
 

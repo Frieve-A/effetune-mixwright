@@ -36,6 +36,89 @@ test('legacy SFZ Note Player references instantiate the current instrument under
   assert.equal(manager.isPluginAvailable('SFZ'), false);
 });
 
+test('hosted Audio Unit and VST 3 nodes remain loadable without an installed catalog', async () => {
+  const { PluginManager } = await assetModule('js/plugin-manager.js');
+  const { PluginListManager } = await assetModule('js/ui/plugin-list-manager.js');
+  const { applySerializedState } = await assetModule('js/utils/serialization-utils.js');
+  const { PLUGIN_SUPPORT_SCRIPTS } = await assetModule('js/plugin-support-scripts.js');
+  const manager = new PluginManager();
+  const { categories, pluginDefinitions } = manager.parsePluginsDefinition(await assetText('plugins/plugins.txt'));
+  manager.effectCategories = categories;
+  const context = vm.createContext({ window: {}, console, atob, btoa });
+  for (const script of PLUGIN_SUPPORT_SCRIPTS.filter(name =>
+    name === 'plugins/plugin-base.js' || name === 'plugins/hosted-plugin.js')) {
+    vm.runInContext(await assetText(script), context);
+  }
+  for (const [name, cid] of [['Audio Unit', '0123456789ABCDEF01234567'],
+    ['VST 3', '0123456789ABCDEF0123456789ABCDEF']]) {
+    const { className, path: script } = pluginDefinitions.get(name);
+    vm.runInContext(await assetText(`${script}.js`), context);
+    manager.pluginClasses[name] = context.window[className];
+    assert.equal(manager.isPluginAvailable(name), true);
+    const plugin = manager.createPlugin(name, { audioHostActive: false });
+    applySerializedState(plugin, { name, enabled: true, parameters: { cid, st: 'AP8=' } });
+    assert.equal(plugin.constructor.name, className);
+    assert.equal(plugin.cid, cid);
+    assert.equal(plugin.getWorkletPluginData().unavailable, true);
+    assert.equal(plugin.getWorkletPluginData().parameters.st, undefined);
+    assert.equal(plugin.getSerializableParameters().st, 'AP8=');
+  }
+  const sections = PluginListManager.prototype.listSections.call({ pluginManager: manager });
+  assert.equal(sections.some(([name]) => name === 'Audio Unit' || name === 'VST 3'), false);
+});
+
+test('Headphone EQ accepts normalized AutoEQ links and sends other measurements to local file import', async () => {
+  const context = vm.createContext({
+    window: {}, document: {}, URL, console, setTimeout, clearTimeout,
+    MutationObserver: class { observe() {} disconnect() {} }
+  });
+  for (const script of ['plugins/plugin-base.js', 'plugins/fir-asset-eq.js', 'plugins/eq/headphone_eq.js']) {
+    vm.runInContext(await assetText(script), context);
+  }
+  const plugin = new context.window.HeadphoneEQPlugin();
+  const reads = [];
+  const fetches = [];
+  const statuses = [];
+  context.fetch = async url => {
+    fetches.push(url);
+    return { ok: true, text: async () => 'AutoEQ response' };
+  };
+  plugin._loadText = async read => {
+    reads.push(read);
+    return (await read()) === 'AutoEQ response';
+  };
+  plugin._setStatus = (...status) => statuses.push(status);
+  plugin._renderStatus = () => {};
+  assert.equal(await plugin._loadUrl('https://github.com/jaakkopasanen/AutoEq/blob/master/results/Example.csv'), true);
+  assert.deepEqual(fetches, ['https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results/Example.csv']);
+  for (const url of ['https://example.com/measurement.csv',
+    'https://raw.githubusercontent.com/jaakkopasanen/AutoEq-copy/master/measurement.csv']) {
+    assert.equal(await plugin._loadUrl(url), false);
+    assert.match(statuses.at(-1)[0], /choose Load Measurement/);
+    assert.equal(statuses.at(-1)[1], 'error');
+  }
+  assert.equal(reads.length, 1);
+  assert.equal(fetches.length, 1);
+
+  plugin._scheduleDesign = () => {};
+  const gridSize = vm.runInContext('HEADPHONE_EQ_GRID.length', context);
+  const curve = Array(gridSize).fill(0);
+  const measured = { key: 'measured', label: 'Measured', mr: curve, mt: curve, mn: 'Measured', tn: 'Target', me: false };
+  const waiting = { ...measured, key: 'waiting', label: 'Waiting', mt: [], mn: 'Waiting', tn: '' };
+  plugin.setSerializedParameters({ selectedMeasurements: [measured, waiting] });
+  assert.deepEqual(JSON.parse(JSON.stringify(plugin.getSerializableParameters().selectedMeasurements)),
+    [measured, waiting]);
+  assert.equal(plugin._hasCorrection(), false);
+  plugin.setSerializedParameters({ mr: curve, mt: curve,
+    selectedMeasurements: [{ key: 'measured', label: 'Measured' }] });
+  assert.equal(plugin._hasCorrection(), true);
+  plugin.setSerializedParameters({ selectedMeasurements: [] });
+  assert.equal(plugin.selectedMeasurements.length, 0);
+  assert.equal(plugin._selectionNotice, '');
+  plugin.setSerializedParameters({ selectedMeasurements: [{}] });
+  assert.match(plugin._selectionNotice, /could not be restored/);
+});
+
 async function spaceKeyFixture() {
   const app = await assetText('js/app.js');
   const match = app.match(/import \{ (install(?:VstSpaceKeyHandler|SpaceKeyGuard)) \} from '([^']+)'/);
@@ -170,6 +253,67 @@ test('shared history snapshots and restoration retain native logical plugin IDs'
   } finally {
     globalThis.window = previousWindow;
     globalThis.document = previousDocument;
+  }
+});
+
+test('hosted plug-in Undo restores evicted bodies and Redo restores an explicit clear', async () => {
+  const { HistoryManager } = await assetModule('js/ui/pipeline/history-manager.js');
+  const { PluginManager } = await assetModule('js/plugin-manager.js');
+  const { getSerializablePluginStateShort } = await assetModule('js/utils/serialization-utils.js');
+  const context = vm.createContext({ window: {}, console, atob, btoa, clearTimeout });
+  for (const script of ['plugins/plugin-base.js', 'plugins/hosted-plugin.js',
+    'plugins/vst3/vst3_plugin.js', 'plugins/au/au_plugin.js']) {
+    vm.runInContext(await assetText(script), context);
+  }
+  const pluginManager = new PluginManager();
+  pluginManager.pluginClasses = { 'VST 3': context.window.Vst3Plugin, 'Audio Unit': context.window.AuPlugin };
+  const createPlugin = pluginManager.createPlugin.bind(pluginManager);
+  pluginManager.createPlugin = name => createPlugin(name, { audioHostActive: false });
+  const vst = pluginManager.createPlugin('VST 3');
+  const au = pluginManager.createPlugin('Audio Unit');
+  const originalBodies = [btoa('VST snapshot'.repeat(1024)), btoa('Audio Unit snapshot'.repeat(1024))];
+  vst.setParameters({ cid: '0123456789ABCDEF0123456789ABCDEF', st: originalBodies[0] });
+  au.setParameters({ cid: '0123456789ABCDEF01234567', st: originalBodies[1] });
+  const published = [];
+  const audioManager = {
+    pipelineA: [vst], pipelineB: [au], currentPipeline: 'A', workletNode: {},
+    getCurrentPipeline() { return this.pipelineA; },
+    dispatchEvent() {}, setMasterBypass() {},
+    synchronizeHistoryState() {
+      published.push([this.pipelineA[0].st, this.pipelineB[0].st]);
+    }
+  };
+  const history = new HistoryManager({ audioManager, pluginManager, expandedPlugins: new Set(), core: {
+    getSerializablePluginState: getSerializablePluginStateShort,
+    updatePipelineUI() {}, updateAllPluginDisplayState() {}
+  } });
+  const previous = { window: globalThis.window, document: globalThis.document };
+  Object.assign(globalThis, { window: {}, document: { querySelector: () => null } });
+  try {
+    history.saveState();
+    history.saveState();
+    assert.equal(history.history.length, 1);
+    for (const side of ['pipelineA', 'pipelineB']) {
+      const snapshot = history.history[0][side][0];
+      assert.equal(Object.hasOwn(snapshot, 'st'), false);
+      assert.ok(snapshot.sh);
+      assert.ok(JSON.stringify(snapshot).length < 512);
+    }
+    vst.setParameters({ st: '' });
+    au.setParameters({ st: '' });
+    history.saveState();
+
+    // One other plug-in can evict both bodies while their history entry remains reachable.
+    const other = pluginManager.createPlugin('VST 3');
+    for (let index = 0; index < 129; index++) {
+      other.setParameters({ st: btoa(String(index)) });
+    }
+    history.undo();
+    assert.deepEqual(published.at(-1), originalBodies);
+    history.redo();
+    assert.deepEqual(published.at(-1), ['', '']);
+  } finally {
+    Object.assign(globalThis, previous);
   }
 });
 

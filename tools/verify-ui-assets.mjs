@@ -418,7 +418,7 @@ if (uiManager.includes('double-blind-test/double-blind-test.js') ||
     browserAudioManager.includes("from './audio/offline-processor.js'") ||
     !uiManager.includes('getDoubleBlindTest() { return null; }') ||
     clipboard.includes("searchParams.get('dbt')") ||
-    !clipboard.includes("searchParams.get('p')") ||
+    !clipboard.includes('const pParam = readPipelineParam(url);') ||
     !clipboard.includes('JSON.parse(text)') || !html.includes('id="pasteButton"')) {
   throw new Error('DBT alternate entries were not removed without preserving normal paste');
 }

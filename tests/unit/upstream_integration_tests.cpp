@@ -11,6 +11,7 @@
 #include "RhythmAnalyzerPluginParams.h"
 #include "TonalBalanceEQPluginParams.h"
 #include "FiveBandPEQPluginParams.h"
+#include "JustIntonationPluginParams.h"
 #include "TubeSimulatorPluginParams.h"
 #include "NoteSpectrogramPluginParams.h"
 #include "SFZNotePlayerPluginParams.h"
@@ -138,6 +139,55 @@ void testDeferredBassLatency() {
     const auto expected = params.phase == 0 ? 0u : params.taps == 0 ? 4224u : 8320u;
     expect(latency == expected && engine->pipelineLatency() == expected, "new bass latency is applied");
     engine->discardPipelineLatencyUpdate();
+  }
+}
+
+void testJustIntonationLatency() {
+  struct Configuration {
+    double sampleRate;
+    std::uint32_t channelCount;
+    std::uint32_t latency;
+  };
+  constexpr Configuration configurations[]{{48000, 1, 5963}, {96000, 2, 11956}};
+  constexpr std::uint32_t blockSize = 128;
+  const effetune::generated::JustIntonationPluginParams params{0, 0};
+  RuntimePlugin runtime;
+  runtime.logicalId = 7;
+  runtime.type = "JustIntonationPlugin";
+  runtime.paramsHash = params.kHash;
+  runtime.packedParameters = packedFixture(params);
+  PipelineState pipeline;
+  pipeline.plugins = {PluginState{7, "Just Intonation", true}};
+
+  for (const auto &config : configurations) {
+    auto engine = std::make_unique<EngineHost>();
+    std::string error;
+    expect(engine->prepare(config.sampleRate, config.channelCount, blockSize,
+                           EngineHost::kDefaultTelemetryBytes, &error), "prepare Just Intonation");
+    expect(engine->rebuild(pipeline, {runtime}, &error), "rebuild Just Intonation");
+    expect(engine->pipelineLatency() == config.latency, "Just Intonation reports its native latency");
+
+    std::array<float, blockSize> left{}, right{};
+    float *channels[]{left.data(), right.data()};
+    for (std::uint32_t at = 0; at < config.latency + blockSize; at += blockSize) {
+      left.fill(0);
+      right.fill(0);
+      if (at == 0)
+        left[0] = 1;
+      bool processed;
+      {
+        effetune::allocation_guard::Scope guard;
+        processed = engine->tryProcessBlock(channels, config.channelCount, blockSize,
+                                            at / config.sampleRate, false);
+      }
+      expect(processed, "process Just Intonation without allocating");
+      for (std::uint32_t frame = 0; frame < blockSize; ++frame)
+        expect(left[frame] == (at + frame == config.latency ? 1.0f : 0.0f),
+               "Just Intonation delays the impulse by its reported latency");
+      if (config.channelCount == 2)
+        expect(std::all_of(right.begin(), right.end(), [](float sample) { return sample == 0; }),
+               "Just Intonation leaves the silent stereo channel unchanged");
+    }
   }
 }
 
@@ -1576,6 +1626,7 @@ void testBackupExport() {
 int main() {
   try {
     testDeferredBassLatency();
+    testJustIntonationLatency();
     testOutputAnalyzers();
     testTelemetrySourceLifetimes();
     testCustomMeterAndLongScope();
