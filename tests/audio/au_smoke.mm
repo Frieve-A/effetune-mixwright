@@ -7,6 +7,7 @@
 #include "../../src/plugin/editor_size.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -187,39 +188,49 @@ Float64 verifyInputCallbackRemoval(AudioUnit unit, Float64 sampleTime) {
   std::promise<void> started;
   auto ready = started.get_future();
   OSStatus publishStatus = noErr;
-  std::jthread publisher([&](std::stop_token stop) {
-    const HostCallbackInfo callbacks{};
-    const auto publish = [&] {
-      return AudioUnitSetProperty(unit, kAudioUnitProperty_HostCallbacks, kAudioUnitScope_Global,
-                                  0, &callbacks, sizeof(callbacks));
-    };
-    publishStatus = publish();
-    started.set_value();
-    while (publishStatus == noErr && !stop.stop_requested()) publishStatus = publish();
-  });
-  ready.wait();
+  {
+    std::atomic_bool stop{false};
+    std::thread publisher([&] {
+      const HostCallbackInfo callbacks{};
+      const auto publish = [&] {
+        return AudioUnitSetProperty(unit, kAudioUnitProperty_HostCallbacks, kAudioUnitScope_Global,
+                                    0, &callbacks, sizeof(callbacks));
+      };
+      publishStatus = publish();
+      started.set_value();
+      while (publishStatus == noErr && !stop.load(std::memory_order_relaxed)) publishStatus = publish();
+    });
+    // Join before the referenced state is destroyed, including on assertion failure.
+    const struct JoinPublisher {
+      std::atomic_bool &stop;
+      std::thread &thread;
+      ~JoinPublisher() {
+        stop.store(true, std::memory_order_relaxed);
+        thread.join();
+      }
+    } joinPublisher{stop, publisher};
+    ready.wait();
 
-  for (unsigned attempt = 0; attempt < 256; ++attempt) {
-    connectInput(unit, kReplacementLevels);
-    require(renderMatches(unit, sampleTime, kReplacementLevels[0], kReplacementLevels[1], true),
-            "The AU effect did not use the installed input callback");
-    sampleTime += kFrames;
+    for (unsigned attempt = 0; attempt < 256; ++attempt) {
+      connectInput(unit, kReplacementLevels);
+      require(renderMatches(unit, sampleTime, kReplacementLevels[0], kReplacementLevels[1], true),
+              "The AU effect did not use the installed input callback");
+      sampleTime += kFrames;
 
-    const AURenderCallbackStruct removed{};
-    check(AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input,
-                               0, &removed, sizeof(removed)), "Remove AU effect input callback");
-    float samples[2 * kFrames]{};
-    AudioBufferList output{1, {{2, sizeof(samples), samples}}};
-    AudioTimeStamp timestamp{};
-    timestamp.mSampleTime = sampleTime;
-    timestamp.mFlags = kAudioTimeStampSampleTimeValid;
-    AudioUnitRenderActionFlags flags = 0;
-    require(AudioUnitRender(unit, &flags, &timestamp, 0, kFrames, &output) == kAudioUnitErr_NoConnection,
-            "The AU effect reused a removed callback during a concurrent publication");
-    sampleTime += kFrames;
+      const AURenderCallbackStruct removed{};
+      check(AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input,
+                                 0, &removed, sizeof(removed)), "Remove AU effect input callback");
+      float samples[2 * kFrames]{};
+      AudioBufferList output{1, {{2, sizeof(samples), samples}}};
+      AudioTimeStamp timestamp{};
+      timestamp.mSampleTime = sampleTime;
+      timestamp.mFlags = kAudioTimeStampSampleTimeValid;
+      AudioUnitRenderActionFlags flags = 0;
+      require(AudioUnitRender(unit, &flags, &timestamp, 0, kFrames, &output) == kAudioUnitErr_NoConnection,
+              "The AU effect reused a removed callback during a concurrent publication");
+      sampleTime += kFrames;
+    }
   }
-  publisher.request_stop();
-  publisher.join();
   check(publishStatus, "Publish AU host callbacks concurrently");
   connectInput(unit, kReplacementLevels);
   return sampleTime;
