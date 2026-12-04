@@ -352,9 +352,19 @@ void verifyEditorSizing(NSView *editor, WKWebView *webView) {
   require(editor.frame.size.width == expectedWidth,
           "The AU Cocoa editor used a narrow host hint as its initial width");
   const auto checkColumnsFit = [&] {
-    const CGFloat expectedZoom = std::min<CGFloat>(1, editor.bounds.size.width / defaultWidth);
-    require(std::abs(webView.pageZoom - expectedZoom) < 1.0e-6,
-            "The AU WebView zoom did not follow the editor width");
+    const NSSize layoutSize = editor.bounds.size;
+    if (std::abs(layoutSize.width - std::max(editor.frame.size.width, defaultWidth)) >= 0.01 ||
+        std::abs(webView.frame.size.width - layoutSize.width) >= 0.01 ||
+        std::abs(webView.frame.size.height - layoutSize.height) >= 0.01) {
+      throw std::runtime_error(std::string("The AU WebView lost the layout width needed for one column: frame ") +
+                               NSStringFromSize(editor.frame.size).UTF8String + ", bounds " +
+                               NSStringFromSize(layoutSize).UTF8String + ", WebView " +
+                               NSStringFromSize(webView.frame.size).UTF8String);
+    }
+    const auto rendered = [editor convertRect:webView.frame toView:editor.superview];
+    require(std::abs(NSWidth(rendered) - NSWidth(editor.frame)) < 0.01 &&
+                std::abs(NSHeight(rendered) - NSHeight(editor.frame)) < 0.01,
+            "The AU WebView did not fit the host's frame");
     NSString *script = [NSString stringWithUTF8String:R"JS(
       for (let attempt = 0; !window.app?.initialized && attempt < 100; ++attempt)
         await new Promise(resolve => setTimeout(resolve, 20));
@@ -393,11 +403,11 @@ void verifyEditorSizing(NSView *editor, WKWebView *webView) {
   checkColumnsFit();
   const auto resize = [&](const NSSize size) {
     [editor setFrameSize:size];
-    require(NSEqualSizes(webView.frame.size, size),
-            "The AU WebView did not resize with its Cocoa editor");
+    require(NSEqualSizes(editor.frame.size, size), "The AU editor did not accept the host's frame");
     checkColumnsFit();
   };
   resize(NSMakeSize(960, 560));
+  resize(NSMakeSize(640, 480));
   resize(NSMakeSize(defaultWidth, 700));
 }
 
@@ -676,7 +686,10 @@ void verifyComponent(const char *path) {
   setOffline(effect.handle, 0);
   auto sampleTime = verifyInputCallbackRemoval(effect.handle, 2 * kFrames);
   @autoreleasepool {
+    __attribute__((objc_precise_lifetime)) NSView *hostView =
+        [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 1600, 1000)];
     __attribute__((objc_precise_lifetime)) NSView *effectEditor = openEditor(effect.handle, url);
+    [hostView addSubview:effectEditor];
     WKWebView *effectWebView = editorWebView(effectEditor);
     verifyEditorSizing(effectEditor, effectWebView);
     verifyTransportPosition(effect.handle, effectWebView, sampleTime);

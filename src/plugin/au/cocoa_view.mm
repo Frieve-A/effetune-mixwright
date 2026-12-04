@@ -6,7 +6,6 @@
 
 #import <AudioUnit/AUCocoaUIView.h>
 #import <Cocoa/Cocoa.h>
-#import <WebKit/WebKit.h>
 
 #include <cmath>
 #include <utility>
@@ -63,7 +62,7 @@ bool hasEditorSize(NSSize size) {
     self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     controller_ = controller;
     editor_ = std::move(editor);
-    editor_->onSize(&rect);
+    [self layoutEditorForFrameSize:self.frame.size];
     if (![self attachEditor]) {
       return nil;
     }
@@ -75,7 +74,6 @@ bool hasEditorSize(NSSize size) {
   if (editor_ && !attached_) {
     attached_ = editor_->attached((__bridge void *)self, Steinberg::kPlatformTypeNSView) ==
                 Steinberg::kResultOk;
-    if (attached_) [self fitEditorWidth];
   }
   return attached_;
 }
@@ -99,21 +97,18 @@ bool hasEditorSize(NSSize size) {
 - (void)setFrameSize:(NSSize)size {
   [super setFrameSize:size];
   if (editor_ && hasEditorSize(size)) {
-    auto rect = editorRect(size);
-    editor_->onSize(&rect);
-    [self fitEditorWidth];
+    [self layoutEditorForFrameSize:size];
   }
 }
 
-- (void)fitEditorWidth {
-  const CGFloat zoom = std::min<CGFloat>(1, self.bounds.size.width / kDefaultEditorWidth);
-  for (NSView *subview in self.subviews) {
-    if ([subview isKindOfClass:WKWebView.class]) {
-      WKWebView *webView = (WKWebView *)subview;
-      if (webView.pageZoom != zoom) webView.pageZoom = zoom;
-      break;
-    }
-  }
+- (void)layoutEditorForFrameSize:(NSSize)size {
+  // Keep the layout wide enough for the sidebar and one column. AppKit scales
+  // both the editor content and its input coordinates into the host's frame.
+  const CGFloat scale = std::min<CGFloat>(1, size.width / kDefaultEditorWidth);
+  auto rect = editorRect(NSMakeSize(size.width / scale, size.height / scale));
+  [self setBoundsSize:NSMakeSize(rect.getWidth(), rect.getHeight())];
+  self.needsDisplay = YES;
+  editor_->onSize(&rect);
 }
 
 - (void)dealloc {
