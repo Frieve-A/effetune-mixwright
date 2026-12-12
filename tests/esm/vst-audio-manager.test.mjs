@@ -717,6 +717,26 @@ test('host lyrics formats map to the upstream model with the transport clock', (
   assert.equal(playing.duration, 180);
 });
 
+test('host lyrics carry ruby through enhanced LRC and normalized JSON', () => {
+  const { manager, load } = createLyricsManager();
+  load({ format: 'lrc', timeOffset: 0, duration: 0,
+    text: '[00:01]<00:01>漢字(かんじ)と<00:02>熟語[じゅくご]<00:03>歌《uta》' });
+  assert.deepEqual(plain(manager.getVisualizerLyrics().data), { synced: true, lines: [{
+    time: 1,
+    text: '漢字と熟語歌',
+    words: [{ time: 1, text: '漢字と' }, { time: 2, text: '熟語' }, { time: 3, text: '歌' }],
+    ruby: [{ start: 0, end: 2, text: 'かんじ' }, { start: 3, end: 5, text: 'じゅくご' },
+      { start: 5, end: 6, text: 'uta' }]
+  }] });
+
+  const line = { text: '🎵漢字', ruby: [{ start: 2, end: 4, text: 'かんじ' }] };
+  for (const synced of [true, false]) {
+    const model = { synced, lines: [synced ? { ...line, time: 1 } : line] };
+    load({ format: 'json', timeOffset: 0, duration: 0, text: JSON.stringify(model) });
+    assert.deepEqual(plain(manager.getVisualizerLyrics().data), model);
+  }
+});
+
 test('host lyrics without a transport clock stay visible when unsynced and stop when synced', () => {
   const { manager, load, unclocked } = createLyricsManager();
   assert.equal(unclocked, 1e9);

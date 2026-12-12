@@ -2260,13 +2260,21 @@ int main(const int argc, char **argv) {
                   'masterBypass:0,abToggle:0,preset:0' || targets.value !== 'preset:0') throw new Error('Preset target unavailable');
               body.prepend(targets);
               targets.focus();
-              targets.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+              const pressTargetKey = key => targets.dispatchEvent(new KeyboardEvent('keydown', {
+                key, bubbles: true, cancelable: true
+              }));
+              pressTargetKey('Enter');
               const list = document.querySelector('.standard-select-list:not([hidden])');
               if (!visible(list)) throw new Error('Mapping target dropdown unavailable');
               const listRect = list.getBoundingClientRect();
               if (!list.contains(document.elementFromPoint(listRect.left + listRect.width / 2,
                   listRect.top + Math.min(12, listRect.height / 2)))) throw new Error('Mapping dropdown is behind modal');
-              targets.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+              const initialOption = targets.getAttribute('aria-activedescendant');
+              pressTargetKey('ArrowDown');
+              const nextOption = targets.getAttribute('aria-activedescendant');
+              if (!initialOption || !nextOption || nextOption === initialOption) throw new Error('Mapping target did not move');
+              pressTargetKey('Escape');
+              if (!list.hidden || !visible(dialog) || targets.value !== 'preset:0') throw new Error('Mapping target did not cancel');
               targets.remove();
               await manager.dialog.close();
               document.getElementById('close-btn').click();

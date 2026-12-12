@@ -40,7 +40,13 @@ stripped; it counts toward the size limit. No further U+FEFF is removed.
 - `lrc`: an LRC document verbatim, including enhanced word tags and
   `[offset:+/-ms]`. The host performs any file-encoding detection and passes
   the decoded text as UTF-8. Only timed lines are shown in a document that has
-  time tags; a document without any is shown as unsynced text.
+  time tags; a document without any is shown as unsynced text. Japanese ruby
+  readings follow the base text, for example `漢字(かんじ)`, `漢字[かんじ]`, or
+  `漢字《kanji》`. Each base is a contiguous run of Han and katakana characters
+  that includes a Han character. Parentheses and square brackets require a
+  kana reading. `《…》` also accepts Latin readings. Readings are limited to
+  32 UTF-16 code units. In enhanced LRC, keep each base and its reading within
+  the same timed word.
 - `json`: the normalized pre-synced form. Map any other lyrics format (TTML,
   SRT, VTT, KRC, QRC, ID3 SYLT, karaoke data, MIDI lyrics) into it host-side:
 
@@ -48,9 +54,10 @@ stripped; it counts toward the size limit. No further U+FEFF is removed.
   {
     "synced": true,
     "lines": [
-      { "time": 12.5, "text": "First line",
-        "words": [ { "time": 12.5, "text": "First " },
-                   { "time": 13.1, "text": "line" } ] }
+      { "time": 12.5, "text": "漢字を読む",
+        "words": [ { "time": 12.5, "text": "漢字を" },
+                   { "time": 13.1, "text": "読む" } ],
+        "ruby": [ { "start": 0, "end": 2, "text": "かんじ" } ] }
     ]
   }
   ```
@@ -60,12 +67,19 @@ stripped; it counts toward the size limit. No further U+FEFF is removed.
   shown as unsynced text in source order and `time` and `words` are ignored.
   `words` is optional per line. When present, the word texts must concatenate to
   exactly the line text, spaces included, because word highlighting is measured
-  in characters of the line. With `"synced": true`, lines and words without a
+  in characters of the line. Optional per-line `ruby` arrays work with both
+  synced and unsynced lyrics. Each span has `start` (inclusive) and `end`
+  (exclusive) offsets in UTF-16 code units into the line's `text`, and a `text`
+  field containing the reading. With `"synced": true`, lines and words without a
   finite `time` are dropped and lines and words are sorted by time, so they need
   not arrive sorted. Unknown members are ignored. The Visualizer limits the
   displayed lyrics to 2048 lines, 32768 characters in total (line texts plus
-  word texts), 4096 characters per line, and 2048 words, keeping the earliest
-  entries.
+  word texts), 4096 characters per line, 2048 words, and 2048 ruby spans,
+  keeping the earliest entries.
+
+Ruby appears above the base text by default. To hide it, turn off **Readings**
+in the Visualizer editor settings for the Lyrics item. The setting is saved
+with the layout.
 
 The plug-in validates the transport only: `notify` does not parse the payload
 for any format. Malformed JSON, or content that normalizes to nothing, shows no

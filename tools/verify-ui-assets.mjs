@@ -65,12 +65,15 @@ if (!backupArchive.includes("new URL('../vendor/jszip-3.10.2.min.js', import.met
     backupArchive.includes('jszip-3.10.1.min.js')) {
   throw new Error('The backup archive loader does not use the bundled JSZip patch release');
 }
-if (/^import\s/m.test(diagnosticsDialog) ||
+const diagnosticsClipboard = "import { copyTextToClipboard } from '../utils/clipboard-utils.js';";
+if (!diagnosticsDialog.startsWith(diagnosticsClipboard) ||
+    /\bimport\b/.test(diagnosticsDialog.slice(diagnosticsClipboard.length)) ||
+    !diagnosticsDialog.includes('await copyTextToClipboard(file.text)') ||
     !diagnosticsDialog.includes('await collect(win, translate)') ||
     !diagnosticsDialog.includes('await saveFile(file)') ||
     diagnosticsDialog.includes('diagnostics.privacy') ||
     electronIntegration.includes('onShowDiagnostics(')) {
-  throw new Error('The diagnostics dialog must use the VST collector and save callbacks');
+  throw new Error('The diagnostics dialog must use only the shared clipboard helper and VST collect/save callbacks');
 }
 
 const requiredFiles = [
@@ -84,6 +87,8 @@ const requiredFiles = [
   'js/vendor/jszip-3.10.2.min.js',
   'js/midi/playback-speed.js',
   'js/ui/visualizer-shared.js',
+  'js/ui/dpad-navigation.js',
+  'js/utils/clipboard-utils.js',
   'js/library/metadata/lyrics.js',
   'js/ui/double-blind-test/pipeline-availability.js',
   'js/library/metadata/text-encoding.js',
@@ -158,6 +163,7 @@ const forbiddenHtml = [
   'googletagmanager.com',
   'google-analytics.com',
   'doubleBlindTestButton',
+  'roomTuningSettingsButton',
   'pipelineAnalyzerButton',
   'pipelineAnalyzerPanel',
   'jsmediatags-3.9.5.min.js',
@@ -207,8 +213,20 @@ if (!bootstrap.includes('const needsHomeKeyForEditing = target => {') ||
     !bootstrap.includes('event.stopImmediatePropagation();')) {
   throw new Error('The VST WebView does not reserve Home outside editable controls');
 }
-if (!app.includes("../vst-audio-manager.js")) {
+if (!app.includes("../vst-audio-manager.js") ||
+    !app.includes('const AudioManagerClass = dependencies.AudioManagerClass || AudioManager;') ||
+    /isAndroidHost|isIOSHost|listenForIOSAudioInterruptions|installAndroidSharedFiles|NetworkOutputIntegration/.test(app)) {
   throw new Error('The application module was not redirected to the VST audio adapter');
+}
+if (!app.includes('installDpadNavigation(document);')) {
+  throw new Error('Missing shared D-pad navigation setup');
+}
+const stateManager = await readFile(path.join(assets, 'js', 'ui', 'state-manager.js'), 'utf8');
+const mobileMenu = await readFile(path.join(assets, 'js', 'ui', 'mobile-menu.js'), 'utf8');
+if ([app, stateManager, mobileMenu].some(source =>
+    /roomTuningSettingsButton|features\/room-tuning\/|featureReturnTab|saveFeatureContext|saveFeatureReturnTab|takeFeatureRequest/.test(source)) ||
+    !app.includes('await this.maybeStartOnboardingTour();')) {
+  throw new Error('Standalone feature navigation must be removed while preserving onboarding');
 }
 if (app.includes('this.audioManager.prefetchDspModule()')) {
   throw new Error('VST startup must leave browser DSP loading to asset preparation');
@@ -376,6 +394,8 @@ if (!bootstrap.includes('.config-dialog .device-section { display: none !importa
 }
 const configIntegration = await readFile(path.join(assets, 'js', 'electron', 'configIntegration.js'), 'utf8');
 if (!configIntegration.includes("const categories = ['general', 'startup', 'display', 'controllers'];") ||
+    !configIntegration.includes("const startupViews = ['effects', 'visualizer'];") ||
+    [app, uiManager, configIntegration].some(source => source.includes('getBrowserAPI')) ||
     configIntegration.includes('id="startup-view-browser"') ||
     configIntegration.includes('id="browser-user-agent"') ||
     !configIntegration.includes('${Object.keys(categoryPanels).map(category => `') ||
@@ -444,8 +464,9 @@ if (uiManager.includes('initializeNetworkMusic') || uiManager.includes('network-
   throw new Error('Excluded network music initialization remains reachable');
 }
 const midiManager = await readFile(path.join(assets, 'js', 'midi', 'midi-controller-manager.js'), 'utf8');
-if (midiManager.includes('android/') || !midiManager.includes('this.navigator.requestMIDIAccess({ sysex })')) {
-  throw new Error('Controller access must retain Web MIDI without the Android integration');
+if (/android\/|ios\/|isAndroidHost|isIOSHost/.test(midiManager) ||
+    !midiManager.includes('this.navigator.requestMIDIAccess({ sysex })')) {
+  throw new Error('Controller access must retain Web MIDI without the mobile integrations');
 }
 const itemBuilder = await readFile(path.join(assets, 'js', 'ui', 'pipeline', 'pipeline-item-builder.js'), 'utf8');
 const sectionHandler = await readFile(path.join(assets, 'js', 'ui', 'pipeline', 'pipeline-section-handler.js'), 'utf8');

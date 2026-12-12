@@ -487,20 +487,24 @@ test('existing Lyrics layouts survive normalization, sharing and same-name user 
   const original = upstream['Lyric Stage'];
   const lyrics = original.items.filter(item => item.type === 'lyrics');
   assert.ok(lyrics.length > 0);
-  const normalized = normalizeLayout(original);
-  assert.deepEqual(normalized.items.filter(item => item.type === 'lyrics'), lyrics.map(item => ({
-    ...item, params: { lyricsPart: '', lyricsVerse: '', ...item.params }
-  })));
-  const snapshot = snapshotLayout(original);
-  assert.deepEqual(decodeLayoutShare(encodeLayoutShare(original)), snapshot);
+  for (const item of lyrics) delete item.params.lyricsRuby;
   const saved = new Map();
   const store = new VisualizerPresetStore();
   store.request = async (_name, _mode, action) => action({
     put: (layout, name) => saved.set(name, structuredClone(layout)),
     get: name => saved.get(name)
   });
-  await store.saveUserPreset('Lyric Stage', original);
-  assert.deepEqual(await store.getUserPreset('Lyric Stage'), snapshot);
+  for (const showReadings of [true, false]) {
+    if (!showReadings) for (const item of lyrics) item.params.lyricsRuby = false;
+    const normalized = normalizeLayout(original);
+    assert.deepEqual(normalized.items.filter(item => item.type === 'lyrics'), lyrics.map(item => ({
+      ...item, params: { lyricsPart: '', lyricsVerse: '', ...item.params, lyricsRuby: showReadings }
+    })));
+    const snapshot = snapshotLayout(original);
+    assert.deepEqual(decodeLayoutShare(encodeLayoutShare(original)), snapshot);
+    await store.saveUserPreset('Lyric Stage', original);
+    assert.deepEqual(await store.getUserPreset('Lyric Stage'), snapshot);
+  }
 });
 
 test('bundled Visualizer reads transient host metadata without an internal player', async () => {
@@ -1457,7 +1461,9 @@ class Element {
   addEventListener(type, callback) {
     this.listeners.set(type, [...(this.listeners.get(type) || []), callback]);
   }
-  removeEventListener() {}
+  removeEventListener(type, callback) {
+    this.listeners.set(type, (this.listeners.get(type) || []).filter(listener => listener !== callback));
+  }
   async dispatch(type) {
     for (const callback of this.listeners.get(type) || []) {
       await callback({ target: this, currentTarget: this, preventDefault() {} });
@@ -1483,11 +1489,11 @@ function diagnosticDialogFixture() {
   const button = label => flatten(body).find(element => element.tagName === 'BUTTON' && element.textContent === label);
   const invocations = [];
   const activeTimers = new Set();
-  const win = {
+  const win = Object.assign(new Element('window'), {
     document,
     setInterval(callback) { invocations.push(callback); activeTimers.add(callback); return callback; },
     clearInterval(timer) { activeTimers.delete(timer); }
-  };
+  });
   return { win, body, button, invocations, activeTimers };
 }
 
@@ -1636,6 +1642,113 @@ async function bootstrap(hostMessage) {
   });
   return context;
 }
+
+test('Diagnostics copies the displayed report and closes back to the Settings button', async t => {
+  const { StateManager } = await assetModule('js/ui/state-manager.js');
+  const { UIManager } = await assetModule('js/ui-manager.js');
+  const { UIEventHandler } = await assetModule('js/ui/pipeline/ui-event-handler.js');
+  const { VisualizerView } = await assetModule('js/visualizer/visualizer-view.js');
+  const context = await bootstrap(async () => ({ ok: true, version: '1.0', sampleRate: 48000, channels: 2 }));
+  const { document, window } = context;
+  window.document = document;
+  const previous = { document: globalThis.document, window: globalThis.window };
+  Object.assign(globalThis, { document, window });
+  t.after(() => Object.assign(globalThis, previous));
+
+  const header = document.body.appendChild(new Element('header'));
+  const settingsMenuButton = header.appendChild(Object.assign(new Element('button'), { id: 'settingsMenuButton' }));
+  const settingsMenu = header.appendChild(Object.assign(new Element('div'), { id: 'settingsMenu' }));
+  const diagnosticsButton = settingsMenu.appendChild(Object.assign(new Element('button'), { id: 'diagnosticsSettingsButton' }));
+  document.getElementById = id => flatten(document.body).find(element => element.id === id);
+  document.querySelector = selector => selector === '.header-buttons' ? header : null;
+  header.querySelector = () => null;
+  header.insertBefore = node => header.appendChild(node);
+  document.createElement = tag => Object.assign(new Element(tag), {
+    style: {}, select() {}, querySelector: () => ({ style: {} })
+  });
+  document.body.removeChild = node => node.remove();
+  const copied = [];
+  document.execCommand = command => {
+    assert.equal(command, 'copy');
+    copied.push(document.activeElement.value);
+    return true;
+  };
+  context.MutationObserver = class { observe() {} };
+  window.setInterval = () => 1;
+  window.clearInterval = () => {};
+  window.uiManager = {
+    stateManager: Object.assign(Object.create(StateManager.prototype), { settingsMenu, settingsMenuButton })
+  };
+  await document.dispatch('DOMContentLoaded');
+
+  settingsMenu.classList.add('show');
+  diagnosticsButton.focus();
+  await diagnosticsButton.click();
+  assert.equal(settingsMenu.classList.contains('show'), false);
+  const button = label => flatten(document.body).find(element => element.tagName === 'BUTTON' && element.textContent === label);
+  await until(() => button('Copy')?.disabled === false);
+  const preview = flatten(document.body).find(element => element.tagName === 'PRE');
+  assert.match(preview.textContent, /Mixwright 1\.0/);
+  await button('Copy').click();
+  assert.deepEqual(copied, [preview.textContent]);
+  assert.equal(byClass(document.body, 'backup-restore-status').textContent, 'Copied');
+
+  document.execCommand = () => false;
+  await button('Copy').click();
+  assert.equal(preview.parentNode.open, true);
+  assert.match(byClass(document.body, 'backup-restore-status').textContent, /copy them manually/);
+  const pipelineCopy = t.mock.fn();
+  UIEventHandler.prototype.initKeyboardEvents.call({
+    clipboardManager: { copySelectedPluginsToClipboard: pipelineCopy }
+  });
+  UIManager.prototype.initKeyboardShortcuts.call({ isDoubleBlindActive: () => false });
+  const visualizer = Object.assign(Object.create(VisualizerView.prototype), {
+    root: new Element('div'), editor: { open: true, selection: new Set([1]), copySelected: t.mock.fn() }
+  });
+  document.addEventListener('keydown', event => visualizer.onEditKeyDown(event));
+  document.addEventListener('paste', event => { if (visualizer.acceptsPaste(event)) event.preventDefault(); });
+  const dispatch = (type, fields) => {
+    const event = { type, target: document.activeElement, defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; }, stopPropagation() {},
+      stopImmediatePropagation() { this.stopped = true; }, ...fields };
+    for (const listener of [...(window.listeners.get(type) || []), ...document.listeners.get(type)]) {
+      listener(event);
+      if (event.stopped) break;
+    }
+    return event.defaultPrevented;
+  };
+  document.body.focus();
+  assert.equal(dispatch('keydown', { key: 'c', ctrlKey: true }), false);
+  assert.equal(dispatch('keydown', { key: 'c', metaKey: true, target: preview }), false);
+  assert.equal(pipelineCopy.mock.callCount(), 0);
+  assert.equal(dispatch('keydown', { key: 'Delete' }), false);
+  assert.equal(dispatch('keydown', { key: 't' }), false);
+  assert.equal(dispatch('paste', { clipboardData: { getData: () => 'paste' } }), false);
+  document.body.classList.add('view-visualizer');
+  assert.equal(dispatch('keydown', { key: 'c', ctrlKey: true }), false);
+  assert.equal(visualizer.editor.copySelected.mock.callCount(), 0);
+  assert.equal(dispatch('keydown', { key: 'Delete' }), false);
+  assert.equal(dispatch('paste', { clipboardData: { getData: () => 'paste' } }), false);
+  assert.equal(dispatch('keydown', { key: 'Tab' }), true);
+  assert.equal(document.activeElement, byClass(document.body, 'diagnostic-summary'));
+  assert.equal(dispatch('keydown', { key: 'Tab', shiftKey: true }), true);
+  assert.equal(document.activeElement, button('Close'));
+  const navigation = [];
+  document.addEventListener('keydown', event => navigation.push(event.key));
+  for (const key of ['ArrowDown', 'Enter']) assert.equal(dispatch('keydown', { key }), false);
+  assert.equal(dispatch('keydown', { key: ' ' }), false);
+  document.body.focus();
+  assert.equal(dispatch('keydown', { key: 'Spacebar', shiftKey: true }), false);
+  assert.deepEqual(navigation, ['ArrowDown', 'Enter', ' ', 'Spacebar']);
+  assert.equal(dispatch('keydown', { key: 'Escape' }), true);
+  assert.equal(document.activeElement, settingsMenuButton);
+  document.body.focus();
+  assert.equal(dispatch('keydown', { key: 'c', ctrlKey: true }), true);
+  assert.equal(visualizer.editor.copySelected.mock.callCount(), 1);
+  document.body.classList.remove('view-visualizer');
+  assert.equal(dispatch('keydown', { key: 'c', ctrlKey: true }), true);
+  assert.equal(pipelineCopy.mock.callCount(), 1);
+});
 
 test('Room EQ imports the original measurement and rejects corrected exports before storage or selection', async t => {
   const { default: storage } = await assetModule('features/measurement/dataStorage.js');

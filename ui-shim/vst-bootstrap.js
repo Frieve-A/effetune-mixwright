@@ -775,6 +775,7 @@
 
     const settingsMenu = document.getElementById('settingsMenu');
     const settingsMenuButton = document.getElementById('settingsMenuButton');
+    const closeSettingsMenu = () => window.uiManager?.stateManager?.closeSettingsMenu();
     const diagnosticsButton = document.getElementById('diagnosticsSettingsButton');
     if (settingsMenu && diagnosticsButton) {
       const updateDiagnosticsLabel = () => {
@@ -783,7 +784,7 @@
       updateDiagnosticsLabel();
       settingsMenuButton?.addEventListener('click', updateDiagnosticsLabel);
       diagnosticsButton.addEventListener('click', () => {
-        settingsMenu.classList.remove('show');
+        closeSettingsMenu();
         void showDiagnostics().catch(error => {
           console.error('Unable to open Diagnostic Information:', error);
           window.uiManager?.setError?.('The diagnostic information could not be opened.', true);
@@ -820,19 +821,19 @@
       };
       settingsMenuButton?.addEventListener('click', updateHelpLabels);
       helpButton.addEventListener('click', () => {
-        settingsMenu.classList.remove('show');
+        closeSettingsMenu();
         void openExternalUrl(productionUrl).catch(() => {
           window.uiManager?.setError?.('Unable to open Help in the default browser.', true);
         });
       });
       githubButton.addEventListener('click', () => {
-        settingsMenu.classList.remove('show');
+        closeSettingsMenu();
         void openExternalUrl(githubUrl).catch(() => {
           window.uiManager?.setError?.('Unable to open GitHub in the default browser.', true);
         });
       });
       aboutButton.addEventListener('click', () => {
-        settingsMenu.classList.remove('show');
+        closeSettingsMenu();
         void showAboutDialog().catch(() => {
           window.uiManager?.setError?.('Unable to open the About dialog.', true);
         });
