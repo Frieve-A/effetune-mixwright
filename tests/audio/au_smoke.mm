@@ -411,6 +411,67 @@ void verifyEditorSizing(NSView *editor, WKWebView *webView) {
   resize(NSMakeSize(defaultWidth, 700));
 }
 
+void verifyEditorResizeHandle(NSView *editor, WKWebView *webView) {
+  using effetune::vst::plugin::kMinimumEditorHeight;
+  using effetune::vst::plugin::kMinimumEditorWidth;
+  NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 960, 560)
+                                                styleMask:NSWindowStyleMaskBorderless
+                                                  backing:NSBackingStoreBuffered defer:YES];
+  NSView *hostView = editor.superview;
+  window.contentView = hostView;
+  [editor setFrameSize:NSMakeSize(960, 560)];
+  const NSPoint corner = NSMakePoint(NSMaxX(editor.bounds) - 4, NSMinY(editor.bounds) + 4);
+  NSView *handle = [editor hitTest:[editor convertPoint:corner toView:hostView]];
+  require(handle.superview == editor && handle != webView,
+          "The AU resize handle did not receive input above the WebView");
+
+  __block NSSize notifiedSize = NSZeroSize;
+  NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+  id observer = [center addObserverForName:NSViewFrameDidChangeNotification object:editor
+                                     queue:nil usingBlock:^(NSNotification *) {
+    notifiedSize = editor.frame.size;
+  }];
+  const NSPoint start = [editor convertPoint:corner toView:nil];
+  const auto mouseEvent = [&](NSEventType type, NSPoint point) {
+    return [NSEvent mouseEventWithType:type location:point modifierFlags:0 timestamp:0
+                         windowNumber:window.windowNumber context:nil eventNumber:0
+                            clickCount:1 pressure:1];
+  };
+  [handle mouseDown:mouseEvent(NSEventTypeLeftMouseDown, start)];
+  [handle mouseDragged:mouseEvent(NSEventTypeLeftMouseDragged,
+                                  NSMakePoint(start.x - 120, start.y + 50))];
+  const NSSize dragSize = editor.frame.size;
+  const NSSize layoutSize = editor.bounds.size;
+  const NSSize webViewSize = webView.frame.size;
+  const bool sentFrameChange = NSEqualSizes(notifiedSize, dragSize);
+  [handle mouseDragged:mouseEvent(NSEventTypeLeftMouseDragged,
+                                  NSMakePoint(start.x - 960, start.y + 560))];
+  const NSSize minimumSize = editor.frame.size;
+  NSScreen *windowScreen = window.screen;
+  NSScreen *screen = windowScreen != nil ? windowScreen : NSScreen.mainScreen;
+  const auto limitToScreen = [&](NSSize size) {
+    if (screen != nil) {
+      size.width = std::min(size.width, std::floor(screen.visibleFrame.size.width));
+      size.height = std::min(size.height, std::floor(screen.visibleFrame.size.height));
+    }
+    return size;
+  };
+  [center removeObserver:observer];
+  window.contentView = nil;
+
+  require(NSEqualSizes(dragSize, limitToScreen(NSMakeSize(840, 510))),
+          "Dragging did not change the AU editor size");
+  require(sentFrameChange, "The AU resize handle did not notify the host");
+  if (std::abs(webViewSize.width - layoutSize.width) >= 0.01 ||
+      std::abs(webViewSize.height - layoutSize.height) >= 0.01) {
+    throw std::runtime_error(std::string("The AU WebView did not follow the resize handle: frame ") +
+                             NSStringFromSize(webViewSize).UTF8String + ", editor bounds " +
+                             NSStringFromSize(layoutSize).UTF8String);
+  }
+  require(NSEqualSizes(minimumSize, limitToScreen(NSMakeSize(kMinimumEditorWidth, kMinimumEditorHeight))),
+          "The AU resize handle did not enforce the editor's minimum size");
+}
+
 void verifyTransportPosition(AudioUnit unit, WKWebView *webView, Float64 &sampleTime) {
   HostCallbackInfo callbacks{};
   callbacks.beatAndTempoProc = [](void *, Float64 *beat, Float64 *tempo) -> OSStatus {
@@ -692,6 +753,7 @@ void verifyComponent(const char *path) {
     [hostView addSubview:effectEditor];
     WKWebView *effectWebView = editorWebView(effectEditor);
     verifyEditorSizing(effectEditor, effectWebView);
+    verifyEditorResizeHandle(effectEditor, effectWebView);
     verifyTransportPosition(effect.handle, effectWebView, sampleTime);
     verifyReentrantListener(effect.handle, effectWebView);
     verifyGestureReadback(effect.handle, effectWebView);

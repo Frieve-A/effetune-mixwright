@@ -793,6 +793,8 @@ tresult PLUGIN_API EffeTuneProcessor::terminate() {
     ++lyricsRevision_;
   }
   std::scoped_lock resources(processingResourcesMutex_);
+  hasRuntimePipeline_ = false;
+  earlyPackingFormat_.reset();
   engineOutputBuffer_.clear();
   dryTransitionBuffer_.clear();
   // The timer that normally drains the ring is already gone, so the records
@@ -1013,7 +1015,6 @@ bool EffeTuneProcessor::configureDspLocked(AutomationResourceLock &resources,
   // A configuration that stops short of rebuilding the pipeline leaves the
   // engine with no topology to process, so the gate stays closed until the UI
   // repacks and rebuilds. Every failure below leaves it closed as well.
-  const auto restoreOnClose = engineWindow.wasReady() && !waitForUiRepack;
   engineWindow.setRestoreOnClose(false);
   adoptPendingParameterImagesLocked(false);
   discardPendingDescriptorLocked();
@@ -1056,14 +1057,32 @@ bool EffeTuneProcessor::configureDspLocked(AutomationResourceLock &resources,
                                   static_cast<std::uint32_t>(maxHostFrames), error)) {
       return false;
     }
-    if (!waitForUiRepack) {
+    const auto formatChanged = earlyPackingFormat_.has_value() &&
+        *earlyPackingFormat_ != PipelinePackingFormat{
+            hostSampleRate * snapshot.oversampling.factor,
+            static_cast<std::uint32_t>(configuredChannels)};
+    auto rebuildRuntime = !waitForUiRepack && !formatChanged;
+    if (rebuildRuntime) {
       const auto &pipeline =
           snapshot.currentPipeline == 'B' ? snapshot.pipelineB : snapshot.pipelineA;
       (void)refreshRuntimeExecutionAdmission(
           pipeline, runtimePlugins_, hostSampleRate * snapshot.oversampling.factor,
           static_cast<std::uint32_t>(configuredChannels));
-      if (!engine_.rebuild(pipeline, runtimePlugins_, error)) {
-        return false;
+      std::string rebuildError;
+      if (!engine_.rebuild(pipeline, runtimePlugins_, &rebuildError)) {
+        // An image accepted before host setup can still fail native staging.
+        // Publish the negotiated format so the page can submit a fresh image.
+        if (!hasRuntimePipeline_ || preparedMaxHostFrames_ != 0 ||
+            stateReplacementPending_.load(std::memory_order_acquire)) {
+          if (error != nullptr) *error = std::move(rebuildError);
+          return false;
+        }
+        std::fprintf(stderr, "EffeTune Mixwright: early pipeline rejected: %s\n",
+                     rebuildError.c_str());
+        if (!engine_.rebuild({}, {}, error)) return false;
+        hasRuntimePipeline_ = false;
+        rebuildRuntime = false;
+        recordProcessTransactionFailure(ProcessTransactionError::processingNotReady);
       }
       runtimeParameterDirty_.fill(false);
       runtimeFullImageDirty_.fill(false);
@@ -1123,7 +1142,8 @@ bool EffeTuneProcessor::configureDspLocked(AutomationResourceLock &resources,
         parameterImageGeneration_.load(std::memory_order_acquire),
         std::memory_order_release);
     preparedMaxHostFrames_ = maxHostFrames;
-    engineWindow.setRestoreOnClose(restoreOnClose);
+    if (rebuildRuntime) earlyPackingFormat_.reset();
+    engineWindow.setRestoreOnClose(rebuildRuntime);
     return true;
   } catch (const std::exception &exception) {
     if (error != nullptr) {
@@ -1162,6 +1182,10 @@ bool EffeTuneProcessor::reconfigureDspPreservingPipeline(
     hostSampleRate_.store(hostSampleRate, std::memory_order_release);
     maxHostFrames_.store(maxHostFrames, std::memory_order_release);
     configuredChannels_.store(configuredChannels, std::memory_order_release);
+    // The replacement page needs the negotiated format to pack its first image.
+    std::scoped_lock stateLock(stateMutex_);
+    publishHostContext(hostSampleRate, static_cast<std::uint32_t>(configuredChannels),
+                       state_.oversampling.factor);
     return true;
   }
   // Publish new host dimensions only after the complete callback is quiet. A
@@ -1171,11 +1195,9 @@ bool EffeTuneProcessor::reconfigureDspPreservingPipeline(
   hostSampleRate_.store(hostSampleRate, std::memory_order_release);
   maxHostFrames_.store(maxHostFrames, std::memory_order_release);
   configuredChannels_.store(configuredChannels, std::memory_order_release);
-  // A DSP that is not playable right now is one whose pipeline the UI has not
-  // repacked yet, and the gate only ever changes under this lock, so the read
-  // is exact. The window inside preserves whatever it finds.
-  return configureDspLocked(resources, error,
-                            !processingReady_.load(std::memory_order_seq_cst));
+  // The hidden page can supply the restored pipeline before setupProcessing().
+  // Prepare it now, even if no previous DSP generation was playable.
+  return configureDspLocked(resources, error, !hasRuntimePipeline_);
 }
 
 bool EffeTuneProcessor::queueDescriptorUpdate(const PipelineState &pipeline,
@@ -5836,6 +5858,7 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
     const auto skippedHosted = decodePipeline(message.plugins, pipeline, runtimes);
     pauseBulkRequestBeforeCommitForTesting();
     auto contextuallyUnsupported = false;
+    auto hostConfigured = false;
     if (stateReplacementPending_.load(std::memory_order_acquire)) {
       const auto previousLatency = latencySamples_.load(std::memory_order_acquire);
       int32 automationRestartFlags = 0;
@@ -5845,7 +5868,24 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
         // and engine become live together inside this single quiet window.
         AutomationResourceLock resources{*this};
         if (!authorizedReplacementRequestLocked()) {
-          return bridgeResult(true);
+          return R"({"ok":true,"success":true,"dspReady":false})";
+        }
+        hostConfigured = maxHostFrames_.load(std::memory_order_acquire) > 0;
+        if (hostConfigured && message.packingFormat) {
+          // A restore after setup can change oversampling while the previous
+          // generation is still playing. Keep it intact until the page repacks.
+          const auto rate = hostSampleRate_.load(std::memory_order_acquire);
+          const auto channels = static_cast<std::uint32_t>(
+              configuredChannels_.load(std::memory_order_acquire));
+          std::scoped_lock stateLock(stateMutex_);
+          const auto factor = state_.oversampling.factor;
+          if (*message.packingFormat != PipelinePackingFormat{rate * factor, channels}) {
+            publishHostContext(rate, channels, factor);
+            return R"({"ok":true,"success":true,"dspReady":false})";
+          }
+        }
+        if (!hostConfigured && !engine_.validateRuntimeParameterLayouts(runtimes, &error)) {
+          return bridgeResult(false, error);
         }
         EngineMutationWindow engineWindow{*this};
         const AudioTimelineWindow timelineWindow{*this};
@@ -5893,7 +5933,8 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
         previousCycleActive_ = false;
         automationScheduler_.reset();
         outputTransition_.reset();
-        if (maxHostFrames_.load(std::memory_order_acquire) > 0 &&
+        earlyPackingFormat_ = hostConfigured ? std::nullopt : message.packingFormat;
+        if (hostConfigured &&
             !configureDspLocked(resources, &error,
                                 /*waitForUiRepack=*/false)) {
           engineWindow.setRestoreOnClose(false);
@@ -5905,10 +5946,10 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
               return runtime.contextuallyBypassed;
             });
         pendingSoundFontMixerStates_.clear();
+        hasRuntimePipeline_ = true;
         stateReplacementPending_.store(false, std::memory_order_release);
         replacementPageAuthorized_ = false;
-        engineWindow.setRestoreOnClose(
-            maxHostFrames_.load(std::memory_order_acquire) > 0);
+        engineWindow.setRestoreOnClose(hostConfigured);
       }
       if (automationRestartFlags != 0) {
         if (auto *handler = getComponentHandler(); handler != nullptr) {
@@ -5919,6 +5960,7 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
       auto result = choc::value::createObject({});
       result.addMember("ok", true);
       result.addMember("success", true);
+      result.addMember("dspReady", hostConfigured);
       result.addMember(
           "skippedUnsupported",
           skippedHosted || contextuallyUnsupported ||
@@ -5938,7 +5980,19 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
       if (requestStartedDuringStateReplacement ||
           stateReplacementPending_.load(std::memory_order_acquire) ||
           bulkRequestCrossedGenerationLocked()) {
-        return bridgeResult(true);
+        return R"({"ok":true,"success":true,"dspReady":false})";
+      }
+      hostConfigured = maxHostFrames_.load(std::memory_order_acquire) > 0;
+      const auto executionContext = readHostContext();
+      if (hostConfigured && message.packingFormat &&
+          *message.packingFormat != PipelinePackingFormat{
+              executionContext.engineSampleRate, executionContext.channels}) {
+        // Even the first startup request may have been packed before setupProcessing().
+        // Let the page pick up the published context and submit matching parameters.
+        return R"({"ok":true,"success":true,"dspReady":false})";
+      }
+      if (!hostConfigured && !engine_.validateRuntimeParameterLayouts(runtimes, &error)) {
+        return bridgeResult(false, error);
       }
       // Closing the gate and proving the audio thread out of process() belong
       // inside this lock: a window opened before it would be reopened by
@@ -5963,23 +6017,22 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
         overlayBoundPipelineValues(message.pipeline, pipeline);
       }
       overlayBoundRuntimeValues(message.pipeline, runtimes);
-      const auto executionContext = readHostContext();
-      contextuallyUnsupported = refreshRuntimeExecutionAdmission(
-          pipeline, runtimes, executionContext.engineSampleRate,
-          executionContext.channels);
-      skippedUnsupported = skippedUnsupported || contextuallyUnsupported;
-      if (!engine_.rebuild(pipeline, runtimes, &error)) {
-        restorePreviousPlayableGeneration(engineWindow, previousPipeline);
-        return bridgeResult(false, error);
+      if (hostConfigured) {
+        contextuallyUnsupported = refreshRuntimeExecutionAdmission(
+            pipeline, runtimes, executionContext.engineSampleRate,
+            executionContext.channels);
+        skippedUnsupported = skippedUnsupported || contextuallyUnsupported;
+        if (!engine_.rebuild(pipeline, runtimes, &error)) {
+          restorePreviousPlayableGeneration(engineWindow, previousPipeline);
+          return bridgeResult(false, error);
+        }
+        if (!synchronizeLatencyLocked(latencyChanged)) {
+          restorePreviousPlayableGeneration(engineWindow, previousPipeline);
+          return bridgeResult(false, "Unable to prepare the master-bypass delay");
+        }
       }
-      if (!synchronizeLatencyLocked(latencyChanged)) {
-        restorePreviousPlayableGeneration(engineWindow, previousPipeline);
-        return bridgeResult(false, "Unable to prepare the master-bypass delay");
-      }
-      // Only a fully rebuilt and latency-valid engine may become the logical,
-      // automation and runtime authority. A refused image leaves every old
-      // control-side generation untouched and is rebuilt above before the gate
-      // can reopen.
+      // Before host setup, retain the image for setupProcessing(). Once the
+      // host is configured, commit only after a successful, latency-valid rebuild.
       adoptNamedAutomationEditsLocked(message.automationEdits);
       undoOpaqueState_ = std::move(candidateUndoOpaqueState);
       {
@@ -5996,6 +6049,8 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
       }
       activePipeline_.store(message.pipeline, std::memory_order_release);
       runtimePlugins_ = std::move(runtimes);
+      hasRuntimePipeline_ = true;
+      earlyPackingFormat_ = hostConfigured ? std::nullopt : message.packingFormat;
       automationRestartFlags = reconcileAutomationBindingsLocked(resources);
       publishAutomationApplyTableLocked();
       runtimeParameterDirty_.fill(false);
@@ -6007,7 +6062,7 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
       engine_.retainAssets(pruneAssetTransfers());
       // This is the path that first makes the DSP playable after a UI repack,
       // so it opens the gate rather than restoring what it found.
-      engineWindow.setRestoreOnClose(true);
+      engineWindow.setRestoreOnClose(hostConfigured);
     }
     if (automationRestartFlags != 0) {
       if (auto *handler = getComponentHandler(); handler != nullptr) {
@@ -6020,6 +6075,7 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
     auto result = choc::value::createObject({});
     result.addMember("ok", true);
     result.addMember("success", true);
+    result.addMember("dspReady", hostConfigured);
     result.addMember("skippedUnsupported", skippedUnsupported);
     appendExecutionStates(result);
     appendActiveAutomationSnapshot(result);
@@ -6121,6 +6177,8 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
       }
       activePipeline_.store(message.pipeline, std::memory_order_release);
       runtimePlugins_ = std::move(activeRuntimes);
+      hasRuntimePipeline_ = true;
+      earlyPackingFormat_.reset();
       automationRestartFlags = reconcileAutomationBindingsLocked(resources);
       publishAutomationApplyTableLocked();
       runtimeParameterDirty_.fill(false);

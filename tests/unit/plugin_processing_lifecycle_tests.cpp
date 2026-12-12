@@ -4970,6 +4970,171 @@ void testHeldControlGuardKeepsProcessedTimelineWithLatency() {
   }
 }
 
+choc::value::Value rebuildPackedGain(EffeTuneProcessor &processor, const int sampleRate) {
+  return choc::json::parse(processor.handleUiMessage(
+      std::string(R"({"type":"pipeline/rebuild","payload":{"packingFormat":{"sampleRate":)") +
+      std::to_string(sampleRate) + R"(,"channels":2},)"
+      R"("plugins":[{"id":1,"type":"VolumePlugin","name":"Volume","enabled":true,)"
+      R"("parameters":{"vl":-6},"wasmParams":[-6],"wasmParamsHash":1719233191}]}})"));
+}
+
+void testRestoredPipelineCanArriveBeforeHostSetup() {
+  // Separate instances can receive the first packed image on opposite sides
+  // of setupProcessing(), depending on when their hidden WebViews start.
+  for (const bool rebuildBeforeSetup : {false, true}) {
+    auto processor = std::make_unique<EffeTuneProcessor>();
+    expect(processor->initializeCore(nullptr, {}) == kResultOk,
+           "initialize the project restore without attaching an editor");
+    constexpr char project[] =
+        R"({"pipelineA":[{"id":1,"type":"VolumePlugin","name":"Volume",)"
+        R"("enabled":true,"parameters":{"vl":-6}}],"currentPipeline":"A"})";
+    ResizableMemoryIBStream state;
+    int32 bytesWritten = 0;
+    expect(state.write(const_cast<char *>(project), sizeof(project) - 1,
+                       &bytesWritten) == kResultOk &&
+               bytesWritten == sizeof(project) - 1,
+           "write the saved project");
+    state.rewind();
+    expect(processor->setState(&state) == kResultOk, "restore the saved project");
+    const auto installPackedGain = [&] {
+      const auto rebuilt = rebuildPackedGain(*processor, 44100);
+      expect(rebuilt["ok"].getBool(), "accept the packed gain in the host format");
+    };
+    const auto packRestoredState = [&] {
+      const auto startup = choc::json::parse(processor->handleUiMessage(
+          R"({"type":"host/getInfo","payload":{"startup":true}})"));
+      expect(startup["stateReplacementPending"].getWithDefault<bool>(false),
+             "the hidden page sees the pending restore");
+      installPackedGain();
+    };
+    if (rebuildBeforeSetup) {
+      packRestoredState();
+      // Upstream startup rebuilds when selecting the A/B slot and again when
+      // connecting the graph. Neither request needs a configured engine yet.
+      installPackedGain();
+      expect(!hostInfo(*processor)["dspReady"].getBool(),
+             "packed state waits for host dimensions before publishing DSP readiness");
+    }
+    auto processSetup = setup(44100.0, 128);
+    expect(processor->setupProcessing(processSetup) == kResultOk,
+           "configure the host processing dimensions");
+    if (!rebuildBeforeSetup) packRestoredState();
+    expect(processor->setActive(true) == kResultOk, "activate the restored project");
+    expectGainProcessing(*processor, 128);
+    const auto info = hostInfo(*processor);
+    expect(info["dspReady"].getBool() && !info["masterBypass"].getBool() &&
+               !info["stateReplacementPending"].getBool(),
+           "the restored pipeline is active without reopening the editor");
+    expect(processor->setActive(false) == kResultOk, "deactivate the restored project");
+    expect(processor->terminate() == kResultOk, "terminate the project restore");
+  }
+}
+
+void testFirstPipelineArrivingAfterSetupMustMatchTheEngineFormat() {
+  for (const bool restore : {false, true}) {
+    auto processor = std::make_unique<EffeTuneProcessor>();
+    expect(processor->initializeCore(nullptr, {}) == kResultOk,
+           "initialize the startup format race");
+    if (restore) {
+      char project[] = R"({"pipelineA":[],"oversampling":{"factor":2}})";
+      ResizableMemoryIBStream state;
+      expect(state.write(project, sizeof(project) - 1, nullptr) == kResultOk,
+             "write the oversampled project");
+      state.rewind();
+      expect(processor->setState(&state) == kResultOk, "restore before host setup");
+    }
+    const auto startup = choc::json::parse(processor->handleUiMessage(
+        R"({"type":"host/getInfo","payload":{"startup":true}})"));
+    expect(startup["engineSampleRate"].getWithDefault<double>(0) == 44100.0,
+           "the page initially packs at the provisional rate");
+    auto processSetup = setup(48000.0, 128);
+    expect(processor->setupProcessing(processSetup) == kResultOk,
+           "negotiate the host format while the page packs its first image");
+    const auto engineRate = restore ? 96000 : 48000;
+    expect(hostInfo(*processor)["engineSampleRate"].getWithDefault<double>(0) == engineRate,
+           "advertise the negotiated engine rate before the first rebuild");
+    const auto stale = rebuildPackedGain(*processor, 44100);
+    expect(stale["ok"].getBool() && !stale["dspReady"].getBool() &&
+               !PluginProcessorTestAccess::processingReady(*processor),
+           "a stale first image cannot activate processing or start asset sync");
+    if (restore) {
+      expect(!rebuildPackedGain(*processor, 48000)["dspReady"].getBool(),
+             "the host rate alone is insufficient for an oversampled project");
+    }
+    const auto repacked = rebuildPackedGain(*processor, engineRate);
+    expect(repacked["ok"].getBool() && repacked["dspReady"].getBool() &&
+               !hostInfo(*processor)["stateReplacementPending"].getBool(),
+           "the same page can finish startup with a matching image");
+    expect(!rebuildPackedGain(*processor, 44100)["dspReady"].getBool() &&
+               PluginProcessorTestAccess::processingReady(*processor),
+           "a late stale request leaves the matching generation playable");
+    expect(processor->terminate() == kResultOk, "terminate the startup format race");
+  }
+}
+
+void testEarlyPipelineMustMatchHostFormatAndParameterLayout() {
+  auto processor = std::make_unique<EffeTuneProcessor>();
+  expect(processor->initializeCore(nullptr, {}) == kResultOk,
+         "initialize the early pipeline format test");
+  const auto rebuild = [&](const int sampleRate, const int channels,
+                           const std::string_view packed, const std::uint32_t hash) {
+    return choc::json::parse(processor->handleUiMessage(
+        std::string(R"({"type":"pipeline/rebuild","payload":{"packingFormat":{"sampleRate":)") +
+        std::to_string(sampleRate) + R"(,"channels":)" + std::to_string(channels) +
+        R"(},"plugins":[{"id":1,"type":"VolumePlugin","name":"Volume","enabled":true,)"
+        R"("parameters":{"vl":-6},"wasmParams":)" + std::string(packed) +
+        R"(,"wasmParamsHash":)" + std::to_string(hash) + "}]}}"));
+  };
+  constexpr auto volumeHash = 1719233191u;
+  expect(!rebuild(44100, 2, "[-6]", 1)["ok"].getBool() &&
+             !rebuild(44100, 2, "[]", volumeHash)["ok"].getBool(),
+         "reject invalid early layouts before accepting a pipeline");
+  const auto early = rebuild(44100, 2, "[-6]", volumeHash);
+  expect(early["ok"].getBool() && !early["dspReady"].getBool(),
+         "stage a valid image while the host format is unknown");
+  auto processSetup = setup(48000.0, 128);
+  expect(processor->setupProcessing(processSetup) == kResultOk,
+         "host setup succeeds when a staged image used a different format");
+  const auto configured = hostInfo(*processor);
+  expect(!configured["dspReady"].getBool() &&
+             configured["engineSampleRate"].getWithDefault<double>(0.0) == 48000.0,
+         "publish the actual host format without installing stale parameters");
+  for (const auto &stale : {rebuild(44100, 2, "[-6]", volumeHash),
+                           rebuild(48000, 1, "[-6]", volumeHash)}) {
+    expect(stale["ok"].getBool() && !stale["dspReady"].getBool(),
+           "a duplicate startup request packed for the wrong format stays deferred");
+  }
+  const auto repacked = rebuild(48000, 2, "[-6]", volumeHash);
+  expect(repacked["ok"].getBool() && repacked["dspReady"].getBool(),
+         "accept the image rebuilt for the actual host format");
+  expect(processor->setActive(true) == kResultOk, "activate the repacked pipeline");
+  expectGainProcessing(*processor, 128);
+  expect(processor->setActive(false) == kResultOk && processor->terminate() == kResultOk,
+         "terminate the early pipeline format test");
+}
+
+void testRefusedEarlyStructuredParametersDoNotRejectHostSetup() {
+  auto processor = std::make_unique<EffeTuneProcessor>();
+  expect(processor->initializeCore(nullptr, {}) == kResultOk,
+         "initialize the structured-parameter startup test");
+  const auto early = choc::json::parse(processor->handleUiMessage(
+      R"({"type":"pipeline/rebuild","payload":{"packingFormat":{"sampleRate":44100,"channels":2},)"
+      R"("plugins":[{"id":1,"type":"MatrixPlugin","name":"Matrix","enabled":true,)"
+      R"("wasmParams":[],"wasmParamsHash":117968709,"wasmParamBytes":[1]}]}})"));
+  expect(early["ok"].getBool() && !early["dspReady"].getBool(),
+         "stage an early image with an invalid structured parameter body");
+  auto processSetup = setup(44100.0, 128);
+  expect(processor->setupProcessing(processSetup) == kResultOk,
+         "reject the image without rejecting otherwise valid host dimensions");
+  expect(!hostInfo(*processor)["dspReady"].getBool(),
+         "keep the rejected image out of the audio callback");
+  installGainPipeline(*processor);
+  expect(processor->setActive(true) == kResultOk, "activate the replacement image");
+  expectGainProcessing(*processor, 128);
+  expect(processor->setActive(false) == kResultOk && processor->terminate() == kResultOk,
+         "terminate the structured-parameter startup test");
+}
+
 void testProcessingSurvivesHostReconfiguration() {
   auto processor = std::make_unique<EffeTuneProcessor>();
   auto initialSetup = setup(44100.0, 128);
@@ -12198,6 +12363,10 @@ int main() {
 #if defined(EFFETUNE_AUTOMATION_HOST_GATE_FIXTURE)
     testHostGateFixturePublishesThreeParameters();
 #endif
+    testRestoredPipelineCanArriveBeforeHostSetup();
+    testFirstPipelineArrivingAfterSetupMustMatchTheEngineFormat();
+    testEarlyPipelineMustMatchHostFormatAndParameterLayout();
+    testRefusedEarlyStructuredParametersDoNotRejectHostSetup();
     testProcessingSurvivesHostReconfiguration();
     testHostProjectTransportSnapshot();
 #if !defined(EFFETUNE_AUTOMATION_HOST_GATE_FIXTURE)

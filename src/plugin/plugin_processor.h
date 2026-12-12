@@ -629,6 +629,11 @@ private:
   bool hasSavedState_ = false;
   std::map<std::uint32_t, SoundFontMixerState> pendingSoundFontMixerStates_;
   std::vector<RuntimePlugin> runtimePlugins_;
+  // Protected by processingResourcesMutex_. A packed pipeline, including an
+  // empty one, can be available before the host configures the DSP.
+  bool hasRuntimePipeline_ = false;
+  // Retained until the staged image is installed or replaced for the host format.
+  std::optional<PipelinePackingFormat> earlyPackingFormat_;
   std::array<bool, kMaxPluginInstances> runtimeParameterDirty_{};
   std::array<bool, kMaxPluginInstances> runtimeFullImageDirty_{};
   static constexpr std::uint16_t kNoAutomationRuntimeIndex = UINT16_MAX;

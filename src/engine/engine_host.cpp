@@ -2,6 +2,7 @@
 
 #include "engine/latency.h"
 #include "engine.h"
+#include "registry.h"
 #include "TonalBalanceEQPluginParams.h"
 #include "NoteSpectrogramPluginParams.h"
 #include "IRReverbPluginParams.h"
@@ -586,6 +587,29 @@ std::uint32_t EngineHost::samplePlayerProcessingChannels(const std::int8_t chann
   return 1u;
 }
 
+bool EngineHost::validateRuntimeParameterLayouts(
+    const std::span<const RuntimePlugin> runtimePlugins, std::string *error) const {
+  for (const auto &runtime : runtimePlugins) {
+    if (runtime.logicalId == 0) continue;
+    const auto kernel = kernels_.find(runtime.type);
+    if (kernel == kernels_.end()) continue;
+    if (runtime.paramsHash != kernel->second.paramsHash) {
+      setError(error, "DSP parameter hash mismatch for " + runtime.type);
+      return false;
+    }
+    if (!runtime.contextuallyBypassed &&
+        runtime.packedParameters.size() != registry::at(kernel->second.index)->paramsFloatCount) {
+      setError(error, "DSP parameter count mismatch for " + runtime.type);
+      return false;
+    }
+    if (runtime.parameterBytes.size() > kernel->second.parameterBytesCapacity) {
+      setError(error, "DSP parameter byte payload is too large for " + runtime.type);
+      return false;
+    }
+  }
+  return true;
+}
+
 bool EngineHost::rebuild(const PipelineState &pipeline,
                          const std::vector<RuntimePlugin> &runtimePlugins, std::string *error) {
   std::scoped_lock lock(engineMutex_);
@@ -597,6 +621,7 @@ bool EngineHost::rebuild(const PipelineState &pipeline,
     setError(error, "Pipeline exceeds 96 native DSP instances");
     return false;
   }
+  if (!validateRuntimeParameterLayouts(runtimePlugins, error)) return false;
   for (std::size_t index = 0; index < runtimePlugins.size(); ++index) {
     const auto &runtime = runtimePlugins[index];
     if (runtime.logicalId == 0 || runtime.type.empty()) {
@@ -669,17 +694,6 @@ bool EngineHost::rebuild(const PipelineState &pipeline,
     if (kernel == kernels_.end()) {
       continue; // Preserve unknown logical state, but never put it in the native pipeline.
     }
-    if (runtime.paramsHash != kernel->second.paramsHash) {
-      clearInstancesUnlocked();
-      setError(error, "DSP parameter hash mismatch for " + runtime.type);
-      return false;
-    }
-    if (runtime.parameterBytes.size() > kernel->second.parameterBytesCapacity) {
-      clearInstancesUnlocked();
-      setError(error, "DSP parameter byte payload is too large for " + runtime.type);
-      return false;
-    }
-
     const auto instanceKernel = runtime.contextuallyBypassed
                                     ? kernels_.find("VolumePlugin")
                                     : kernel;

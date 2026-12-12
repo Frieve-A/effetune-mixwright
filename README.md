@@ -32,6 +32,8 @@ instrument files; keep them in place when reopening a project.
 
 The existing **EffeTune Mixwright** audio effect retains its plug-in identity
 and audio inputs. It can also receive MIDI when the host routes MIDI to effects.
+The DAW supplies the audio input, so the Mixwright editor needs no microphone
+permission.
 
 Live DAW MIDI can drive the Visualizer's Notes, Drums, Guitar, MIDI Mixer, and
 MIDI Event List. When the host supplies tempo and musical position, the
@@ -81,6 +83,12 @@ it, such as the Visualizer's Space+drag hand tool. Browser page scrolling remain
 suppressed. Holding Space sends a single press to the host, followed by its
 release, so key repeat does not repeatedly toggle playback. Text entry, control
 activation, composition, and Ctrl/Alt/Meta shortcuts retain their UI behavior.
+
+## Audio Unit Editor Size
+
+Drag the handle in the bottom-right corner of the Mixwright Audio Unit editor to
+resize it. The DAW receives the editor's new size and manages the surrounding
+plug-in window.
 
 ## Windows Editor Startup
 

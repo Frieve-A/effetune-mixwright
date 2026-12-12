@@ -102,6 +102,7 @@ struct RoutedUiMessage {
   std::uint64_t operationRevision = 0;
   std::optional<std::uint64_t> nowPlayingRevision;
   std::optional<std::uint64_t> lyricsRevision;
+  std::optional<PipelinePackingFormat> packingFormat;
   std::size_t assetByteSize = 0;
   std::size_t assetOffset = 0;
   char pipeline = 'A';

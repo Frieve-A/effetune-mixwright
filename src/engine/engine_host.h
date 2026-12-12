@@ -232,6 +232,8 @@ public:
   [[nodiscard]] bool rebuild(const PipelineState &pipeline,
                              const std::vector<RuntimePlugin> &runtimePlugins,
                              std::string *error = nullptr);
+  [[nodiscard]] bool validateRuntimeParameterLayouts(
+      std::span<const RuntimePlugin> runtimePlugins, std::string *error) const;
   [[nodiscard]] bool updateDescriptor(const PipelineState &pipeline,
                                       std::string *error = nullptr);
   [[nodiscard]] bool makeDescriptorCommand(const PipelineState &pipeline,

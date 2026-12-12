@@ -78,6 +78,13 @@ struct PipelineState {
   std::vector<PluginState> plugins;
 };
 
+struct PipelinePackingFormat {
+  double sampleRate = 0.0;
+  std::uint32_t channels = 0;
+
+  [[nodiscard]] bool operator==(const PipelinePackingFormat &) const = default;
+};
+
 enum class AutomationBindingLifecycle { active, dormant, tombstone };
 
 struct AutomationBindingState {

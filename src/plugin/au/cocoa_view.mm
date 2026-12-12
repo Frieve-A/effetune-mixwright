@@ -13,6 +13,7 @@
 namespace {
 
 using effetune::vst::plugin::kDefaultEditorWidth;
+constexpr CGFloat kResizeHandleSize = 20;
 
 Steinberg::ViewRect editorRect(NSSize size) {
   using effetune::vst::plugin::scaleEditorDimension;
@@ -29,11 +30,53 @@ bool hasEditorSize(NSSize size) {
 @interface FrieveMixwrightAUView : NSView
 - (instancetype)initWithController:(Steinberg::Vst::IEditController *)controller
                      preferredSize:(NSSize)size;
+- (void)resizeFromHandle:(NSSize)size;
+@end
+
+@interface FrieveMixwrightAUResizeHandle : NSView
+@end
+
+@implementation FrieveMixwrightAUResizeHandle {
+  NSPoint dragStart_;
+  NSSize initialSize_;
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+  [super drawRect:dirtyRect];
+  [NSColor.controlBackgroundColor setFill];
+  [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:4 yRadius:4] fill];
+  [NSColor.secondaryLabelColor setStroke];
+  NSBezierPath *lines = [NSBezierPath bezierPath];
+  lines.lineWidth = 1.5;
+  for (const CGFloat length : {5.0, 9.0, 13.0}) {
+    [lines moveToPoint:NSMakePoint(kResizeHandleSize - 4 - length, 4)];
+    [lines lineToPoint:NSMakePoint(kResizeHandleSize - 4, 4 + length)];
+  }
+  [lines stroke];
+}
+
+- (BOOL)mouseDownCanMoveWindow {
+  return NO;
+}
+
+- (void)mouseDown:(NSEvent *)event {
+  dragStart_ = [self.window convertPointToScreen:event.locationInWindow];
+  initialSize_ = self.superview.frame.size;
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+  // Screen coordinates stay stable while the host moves or resizes its window.
+  const NSPoint point = [self.window convertPointToScreen:event.locationInWindow];
+  auto *editor = (FrieveMixwrightAUView *)self.superview;
+  [editor resizeFromHandle:NSMakeSize(initialSize_.width + point.x - dragStart_.x,
+                                      initialSize_.height + dragStart_.y - point.y)];
+}
 @end
 
 @implementation FrieveMixwrightAUView {
   Steinberg::IPtr<Steinberg::Vst::IEditController> controller_;
   Steinberg::IPtr<Steinberg::IPlugView> editor_;
+  FrieveMixwrightAUResizeHandle *resizeHandle_;
   bool attached_;
 }
 
@@ -60,8 +103,11 @@ bool hasEditorSize(NSSize size) {
   self = [super initWithFrame:NSMakeRect(0, 0, rect.getWidth(), rect.getHeight())];
   if (self != nil) {
     self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    self.postsFrameChangedNotifications = YES;
     controller_ = controller;
     editor_ = std::move(editor);
+    resizeHandle_ = [[FrieveMixwrightAUResizeHandle alloc] initWithFrame:NSZeroRect];
+    resizeHandle_.toolTip = @"Drag to resize";
     [self layoutEditorForFrameSize:self.frame.size];
     if (![self attachEditor]) {
       return nil;
@@ -74,6 +120,9 @@ bool hasEditorSize(NSSize size) {
   if (editor_ && !attached_) {
     attached_ = editor_->attached((__bridge void *)self, Steinberg::kPlatformTypeNSView) ==
                 Steinberg::kResultOk;
+    if (attached_) {
+      [self addSubview:resizeHandle_ positioned:NSWindowAbove relativeTo:nil];
+    }
   }
   return attached_;
 }
@@ -81,6 +130,7 @@ bool hasEditorSize(NSSize size) {
 - (void)detachEditor {
   if (attached_) {
     attached_ = false;
+    [resizeHandle_ removeFromSuperview];
     editor_->removed();
   }
 }
@@ -96,8 +146,27 @@ bool hasEditorSize(NSSize size) {
 
 - (void)setFrameSize:(NSSize)size {
   [super setFrameSize:size];
+  size = self.frame.size;
   if (editor_ && hasEditorSize(size)) {
     [self layoutEditorForFrameSize:size];
+  }
+}
+
+- (void)resizeFromHandle:(NSSize)size {
+  // The host can observe the AU view's frame change and resize its container.
+  auto rect = editorRect(size);
+  if (editor_->checkSizeConstraint(&rect) != Steinberg::kResultOk) {
+    return;
+  }
+  size = NSMakeSize(rect.getWidth(), rect.getHeight());
+  NSScreen *windowScreen = self.window.screen;
+  if (NSScreen *screen = windowScreen != nil ? windowScreen : NSScreen.mainScreen) {
+    const NSSize visible = screen.visibleFrame.size;
+    size.width = std::min(size.width, std::floor(visible.width));
+    size.height = std::min(size.height, std::floor(visible.height));
+  }
+  if (!NSEqualSizes(size, self.frame.size)) {
+    [self setFrameSize:size];
   }
 }
 
@@ -107,6 +176,10 @@ bool hasEditorSize(NSSize size) {
   const CGFloat scale = std::min<CGFloat>(1, size.width / kDefaultEditorWidth);
   auto rect = editorRect(NSMakeSize(size.width / scale, size.height / scale));
   [self setBoundsSize:NSMakeSize(rect.getWidth(), rect.getHeight())];
+  const CGFloat handleSize = kResizeHandleSize / scale;
+  resizeHandle_.frame = NSMakeRect(NSMaxX(self.bounds) - handleSize, NSMinY(self.bounds),
+                                  handleSize, handleSize);
+  [resizeHandle_ setBoundsSize:NSMakeSize(kResizeHandleSize, kResizeHandleSize)];
   self.needsDisplay = YES;
   editor_->onSize(&rect);
 }

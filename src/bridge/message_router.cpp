@@ -590,6 +590,16 @@ bool MessageRouter::decode(const std::string_view json, RoutedUiMessage &message
       decoded.action = UiAction::rebuildPipeline;
       decoded.pipeline = payload["pipeline"].getWithDefault<std::string>("A") == "B" ? 'B' : 'A';
       decoded.masterBypass = payload["masterBypass"].getWithDefault<bool>(false);
+      if (const auto format = payload["packingFormat"]; format.isObject()) {
+        const auto rate = format["sampleRate"].getWithDefault<double>(0.0);
+        const auto channels = format["channels"].getWithDefault<std::int64_t>(0);
+        if (!std::isfinite(rate) || rate <= 0 || channels < 1 ||
+            channels > EngineHost::kMaxChannels) {
+          setError(error, "Invalid DSP packing format");
+          return false;
+        }
+        decoded.packingFormat = PipelinePackingFormat{rate, static_cast<std::uint32_t>(channels)};
+      }
       if (!decodePlugins(payload["plugins"], decoded.plugins, error) ||
           !decodeAutomationEdits(payload["automationEdits"], decoded.automationEdits,
                                  error)) {

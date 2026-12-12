@@ -520,6 +520,7 @@ class NativePort {
       return window.__effetuneHostCall('pipeline/rebuild', {
         pipeline,
         plugins: normalizedPlugins,
+        ...(message.packingFormat && { packingFormat: message.packingFormat }),
         automationEdits: edits.map(edit => edit.payload)
       }).then(result => {
         this.owner.applyHostAutomationDeltas(result.automationDeltas);
@@ -528,7 +529,9 @@ class NativePort {
           this.owner.unsupportedWarningShown = true;
           window.uiManager?.setError?.('Some effects are unavailable and were bypassed.', false);
         }
-        this.owner.synchronizeNativeAssetMembership();
+        // The first packed image can arrive before the host configures the DSP.
+        // Asset targets will exist on the rebuild for the published host context.
+        if (result.dspReady !== false) this.owner.synchronizeNativeAssetMembership();
         this.synchronizeSpectrumTaps(true);
         this.owner.scheduleLatencyService();
         return result;
@@ -1104,6 +1107,8 @@ function fakeAudioContext(sampleRate, channels) {
 export class AudioManager extends BrowserAudioManager {
   constructor(...args) {
     super(...args);
+    // The DAW owns audio I/O. Shared UI gestures must not resume browser capture.
+    this.powerPolicyController.enabled = false;
     this.nativePort = new NativePort(this);
     this.nativeNode = fakeNode(this.nativePort);
     this.telemetryHub.setPort(this.nativePort);
@@ -1592,19 +1597,24 @@ export class AudioManager extends BrowserAudioManager {
       return payload;
     });
     try {
-      await this.nativePort.postMessage({
+      const result = await this.nativePort.postMessage({
         type: 'updatePlugins',
-        plugins
+        plugins,
+        packingFormat: {
+          sampleRate: parameterOptions.sampleRate,
+          channels: parameterOptions.outputChannelCount
+        }
       }, 'audio-manager-rebuild');
-      // Rebuild acknowledgements and telemetry omit readiness. Settle the first
-      // graph from an authoritative snapshot before the startup view opens.
+      // Settle the first graph with a readiness snapshot for the current host
+      // context before the startup view opens.
       // Context synchronization owns its generation change after its rebuild.
-      if (window.app?.initialized !== true && !this.nativeContextSync && !this.isDspReady()) {
+      if (window.app?.initialized !== true && !this.nativeContextSync &&
+          (result?.dspReady === false || !this.isDspReady())) {
         const info = await window.__effetuneHostCall('host/getInfo');
+        this.applyNativePerformanceStatus(info);
         if ((info.contextGeneration || 0) !== this.nativeContextGeneration) {
           await this.synchronizeNativeContext(info);
         }
-        this.applyNativePerformanceStatus(info);
       }
     } catch (error) {
       return `Audio Error: ${error?.message || String(error)}`;
@@ -1702,7 +1712,14 @@ export class AudioManager extends BrowserAudioManager {
     this._syncWasmAssetMembership?.(this.nativeNode, this.pipeline, { trackState: true });
   }
 
+  // Native asset membership is published after the topology acknowledgement.
+  syncPrimaryWasmAssetMembership() {}
+
   commitPowerTopologyMutation(message, { reason = '' } = {}) {
+    if (reason === 'pipeline-full-update') {
+      const { sampleRate, outputChannelCount } = getPluginParameterOptions(this);
+      message = { ...message, packingFormat: { sampleRate, channels: outputChannelCount } };
+    }
     return Promise.resolve(this.nativePort.postMessage(message, reason)).then(result => {
       if (result?.ok !== false) return true;
       if (!this.nativeTopologyRollbackPending) {
@@ -1986,6 +2003,7 @@ export class AudioManager extends BrowserAudioManager {
       const latest = info?.engineSampleRate ? info : await window.__effetuneHostCall('host/getInfo');
       const generation = latest.contextGeneration || 0;
       if (generation === this.nativeContextGeneration) return;
+      let readiness = latest;
       try {
         if (this.audioContext) {
           this.audioContext.sampleRate = latest.engineSampleRate;
@@ -2003,6 +2021,8 @@ export class AudioManager extends BrowserAudioManager {
         this.seedRestoredAutomationBaseline();
         const error = await this.rebuildPipeline();
         if (error) throw new Error(error);
+        // Packing the new context's pipeline can make its DSP ready.
+        if (latest.dspReady === false) readiness = await window.__effetuneHostCall('host/getInfo');
       } catch (error) {
         // A refused rebuild must not turn the telemetry timer into repeated topology edits.
         this.nativeContextSyncFailedGeneration = generation;
@@ -2013,7 +2033,7 @@ export class AudioManager extends BrowserAudioManager {
       }
       this.nativeContextGeneration = generation;
       this.nativeContextSyncFailedGeneration = null;
-      this.applyNativeReadiness(latest);
+      this.applyNativeReadiness(readiness);
       window.uiManager?.updateSampleRateDisplay?.();
     })().finally(() => { this.nativeContextSync = null; });
     return this.nativeContextSync;

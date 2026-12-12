@@ -1795,7 +1795,10 @@ test('initial native rebuild settles authoritative readiness before publishing g
   const syncStart = source.indexOf('  async synchronizeNativeContext(');
   const syncEnd = source.indexOf('\n  scheduleLatencyService()', syncStart);
   for (const scenario of ['ready', 'unavailable', 'rebuild-failed', 'refresh-failed',
-    'preserved', 'other-generation', 'runtime', 'context-sync']) {
+    'preserved', 'other-generation', 'other-generation-unready', 'runtime', 'context-sync']) {
+    const generationChanged = scenario.startsWith('other-generation');
+    const pendingRestore = scenario === 'other-generation-unready';
+    const initiallyReady = scenario === 'preserved' || pendingRestore;
     const { context, port, node } = createNativePort();
     const calls = [], events = [];
     const snapshot = Promise.withResolvers();
@@ -1826,29 +1829,38 @@ test('initial native rebuild settles authoritative readiness before publishing g
       calls.push(type);
       if (type === 'pipeline/rebuild') {
         if (scenario === 'rebuild-failed') throw new Error('Test rebuild rejected');
+        if (pendingRestore) {
+          const first = calls.filter(call => call === 'pipeline/rebuild').length === 1;
+          assert.equal(payload.packingFormat.sampleRate, first ? 48000 : 96000);
+          return { ok: true, dspReady: !first };
+        }
         return { ok: true };
       }
       assert.equal(type, 'host/getInfo');
+      if (pendingRestore && calls.filter(call => call === 'pipeline/rebuild').length === 2) {
+        return { dspReady: true, contextGeneration: 8, engineSampleRate: 96000, channels: 2 };
+      }
       if (!payload?.startup) return snapshot.promise;
-      return { dspReady: scenario === 'preserved', contextGeneration: 7, engineSampleRate: 48000, channels: 2 };
+      return { dspReady: initiallyReady, stateReplacementPending: pendingRestore,
+        contextGeneration: 7, engineSampleRate: 48000, channels: 2 };
     };
     assert.equal(await manager.initAudio(), '');
-    assert.equal(manager.isDspReady(), scenario === 'preserved');
+    assert.equal(manager.isDspReady(), initiallyReady);
     if (scenario === 'runtime') context.window.app.initialized = true;
     if (scenario === 'context-sync') manager.nativeContextSync = Promise.resolve();
     const rebuilt = manager.rebuildPipeline();
-    if (['ready', 'unavailable', 'refresh-failed', 'other-generation'].includes(scenario)) {
+    if (generationChanged || ['ready', 'unavailable', 'refresh-failed'].includes(scenario)) {
       await new Promise(resolve => setTimeout(resolve, 0));
       assert.deepEqual(calls, ['host/getInfo', 'pipeline/rebuild', 'host/getInfo']);
       assert.equal(events.includes('audioGraphRebuilt'), false, 'startup awaits its authoritative snapshot');
-      assert.equal(manager.isDspReady(), false);
+      assert.equal(manager.isDspReady(), initiallyReady);
     }
     if (scenario === 'refresh-failed') snapshot.reject(new Error('Test snapshot rejected'));
-    else snapshot.resolve({ dspReady: scenario !== 'unavailable',
-      contextGeneration: scenario === 'other-generation' ? 8 : 7, engineSampleRate: 48000, channels: 2 });
+    else snapshot.resolve({ dspReady: scenario !== 'unavailable' && !pendingRestore,
+      contextGeneration: generationChanged ? 8 : 7, engineSampleRate: pendingRestore ? 96000 : 48000, channels: 2 });
     assert.equal(await rebuilt, scenario === 'rebuild-failed' ? 'Audio Error: Test rebuild rejected'
       : scenario === 'refresh-failed' ? 'Audio Error: Test snapshot rejected' : '');
-    assert.equal(manager.isDspReady(), ['ready', 'preserved', 'other-generation'].includes(scenario));
+    assert.equal(manager.isDspReady(), generationChanged || ['ready', 'preserved'].includes(scenario));
     assert.equal(events.includes('audioGraphRebuilt'), !scenario.endsWith('-failed'));
     if (scenario === 'preserved') assert.deepEqual(calls, ['host/getInfo']);
     if (['runtime', 'context-sync', 'rebuild-failed'].includes(scenario))
@@ -1856,9 +1868,12 @@ test('initial native rebuild settles authoritative readiness before publishing g
     assert.equal(manager.currentPipeline, 'B');
     assert.equal(manager.pipelineA, pipelineA);
     assert.equal(manager.pipelineB, pipelineB);
-    if (scenario === 'other-generation')
-      assert.deepEqual(calls, ['host/getInfo', 'pipeline/rebuild', 'host/getInfo', 'pipeline/rebuild']);
-    assert.equal(manager.nativeContextGeneration, scenario === 'other-generation' ? 8 : 7);
+    if (generationChanged) {
+      const expected = ['host/getInfo', 'pipeline/rebuild', 'host/getInfo', 'pipeline/rebuild'];
+      if (pendingRestore) expected.push('host/getInfo');
+      assert.deepEqual(calls, expected);
+    }
+    assert.equal(manager.nativeContextGeneration, generationChanged ? 8 : 7);
     port.close();
   }
 });
@@ -4630,6 +4645,33 @@ test('a preserved startup rebuild registers native asset membership', async () =
   assert.equal(manager.pipeline, pipeline);
   assert.equal(window.pipeline, pipeline);
   assert.deepEqual(calls, ['membership', 'audioGraphRebuilt']);
+});
+
+test('an early startup rebuild registers asset targets only after host setup', async () => {
+  const { context, port } = createNativePort();
+  const hostCall = context.window.__effetuneHostCall;
+  let dspReady = false;
+  let memberships = 0;
+  port.owner.synchronizeNativeAssetMembership = () => { memberships++; };
+  const packingFormat = { sampleRate: 44100, channels: 2 };
+  context.window.__effetuneHostCall = async (type, payload) => {
+    assert.equal(type, 'pipeline/rebuild');
+    assert.deepEqual(payload.packingFormat, packingFormat);
+    return { ok: true, dspReady };
+  };
+  try {
+    // Startup can send the saved image more than once before the host is set up.
+    const rebuild = () => port.postMessage({ type: 'updatePlugins', plugins: [], packingFormat });
+    await rebuild();
+    await rebuild();
+    assert.equal(memberships, 0);
+    dspReady = true;
+    await rebuild();
+    assert.equal(memberships, 1);
+  } finally {
+    context.window.__effetuneHostCall = hostCall;
+    port.close();
+  }
 });
 
 const hostAutomationStart = source.indexOf('  applyHostAutomationDeltas(');

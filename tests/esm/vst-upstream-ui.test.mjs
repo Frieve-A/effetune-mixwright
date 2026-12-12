@@ -13,6 +13,26 @@ const assets = path.resolve(process.argv[assetsIndex + 1]);
 const assetText = relative => readFile(path.join(assets, relative), 'utf8');
 const assetModule = relative => import(pathToFileURL(path.join(assets, relative)).href);
 
+test('native editor interaction does not request browser audio input', async t => {
+  const previous = { window: globalThis.window, document: globalThis.document };
+  Object.assign(globalThis, {
+    window: Object.assign(new EventTarget(), { sessionStorage: {}, location: { search: '' } }),
+    document: new EventTarget()
+  });
+  t.after(() => Object.assign(globalThis, previous));
+
+  const { AudioManager } = await assetModule('vst-audio-manager.js');
+  const manager = new AudioManager();
+  t.after(() => clearInterval(manager.telemetryTimer));
+  manager.contextManager.audioContext = { state: 'running' };
+
+  const capture = t.mock.method(manager.ioManager, 'beginReacquireAudioInput', async () => {
+    throw new DOMException('Test blocked capture', 'NotAllowedError');
+  });
+  await manager.powerPolicyController.requestResumeFromUserInteraction('pointer');
+  assert.equal(capture.mock.callCount(), 0);
+});
+
 test('legacy SFZ Note Player references instantiate the current instrument under its stable type', async () => {
   const { PluginManager } = await assetModule('js/plugin-manager.js');
   const { getSerializablePluginStateShort } = await assetModule('js/utils/serialization-utils.js');
