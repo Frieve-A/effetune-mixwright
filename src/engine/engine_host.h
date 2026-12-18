@@ -211,6 +211,7 @@ public:
   private:
     friend class EngineHost;
     EngineHost *host_ = nullptr;
+    std::uint32_t blockFrames_ = 0;
     bool latencyDirty_ = false;
     bool pipelinePlanDirty_ = false;
     bool failed_ = false;
@@ -338,7 +339,7 @@ public:
 private:
   friend class plugin::PluginProcessorTestAccess;
   friend class EngineHostTestAccess;
-  enum class AnalysisRole { other, display, rhythm, producer, consumer };
+  enum class AnalysisRole { other, display, rhythm, producer, consumer, swing };
   struct CircuitFaultProjection {
     RuntimeFaultKind kind = RuntimeFaultKind::tubeCircuit;
     std::uint32_t instanceEpoch = 0;
@@ -366,6 +367,11 @@ private:
     float minimumMidi = 0.0f;
     float maximumMidi = 0.0f;
     bool metronomeClick = false;
+    bool defaultRhythmRange = false;
+    struct SwingClock {
+      double expectedPpq = 0., step = 0., nextBeat = 0.;
+      std::uint32_t blockFrames = 0, inputDelay = 0;
+    } swingClock;
     et_instance analysisSource = 0;
     et_instance pendingAnalysisSource = 0;
     std::uint32_t renderChannels = 0;
@@ -376,6 +382,8 @@ private:
   };
 
   void discoverKernels();
+  [[nodiscard]] bool stageSwingTransport(InstanceEntry &entry, const et_host_transport *transport,
+                                          std::uint32_t frames, std::uint32_t blockFrames) noexcept;
   [[nodiscard]] bool stageFloatsUnlocked(InstanceEntry &entry,
                                         std::span<const float> packed,
                                         std::uint32_t paramsHash) noexcept;

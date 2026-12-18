@@ -144,6 +144,8 @@ Value encodeAutomation(const AutomationState &automation) {
     encoded.addMember("parameterKey", binding.parameterKey);
     encoded.addMember("elementIndex", static_cast<std::int64_t>(binding.elementIndex));
     encoded.addMember("lifecycle", lifecycleToString(binding.lifecycle));
+    encoded.addMember("normalizationVersion",
+                      static_cast<std::int64_t>(binding.normalizationVersion));
     bindings.addArrayElement(std::move(encoded));
   }
   object.addMember("bindings", std::move(bindings));
@@ -352,6 +354,15 @@ bool decodeAutomation(const ValueView object, AutomationState &automation) {
       continue;
     }
     AutomationBindingState binding;
+    binding.normalizationVersion = 1;
+    if (encoded.hasObjectMember("normalizationVersion")) {
+      const auto version = encoded["normalizationVersion"];
+      if (!version.isInt() || version.get<std::int64_t>() < 1 ||
+          version.get<std::int64_t>() > UINT32_MAX) {
+        return false;
+      }
+      binding.normalizationVersion = static_cast<std::uint32_t>(version.get<std::int64_t>());
+    }
     binding.slot = static_cast<std::uint32_t>(slot);
     binding.pipeline = encoded["pipeline"].getWithDefault<std::string>("A") == "B" ? 'B' : 'A';
     binding.pluginId = static_cast<std::uint32_t>(pluginId);
@@ -362,7 +373,7 @@ bool decodeAutomation(const ValueView object, AutomationState &automation) {
         encoded["lifecycle"].getWithDefault<std::string>("dormant"));
     static const std::unordered_set<std::string_view> knownBindingFields{
         "slot",       "pipeline",     "pluginId",  "pluginType",
-        "parameterKey", "elementIndex", "lifecycle"};
+        "parameterKey", "elementIndex", "lifecycle", "normalizationVersion"};
     binding.extraJson = unknownMembersJson(encoded, knownBindingFields);
     automation.bindings.push_back(std::move(binding));
   }

@@ -3,7 +3,9 @@
 #include "../../external/effetune/dsp/generated/cpp/OscilloscopePluginParams.h"
 #include "../../external/effetune/dsp/generated/cpp/TubeSimulatorPluginParams.h"
 #include "../../external/effetune/dsp/generated/cpp/AdaptivePredictionEffectPluginParams.h"
+#include "../../external/effetune/dsp/generated/cpp/MultiChannelPanelPluginParams.h"
 #include "../../external/effetune/dsp/generated/cpp/SFZNotePlayerPluginParams.h"
+#include "../../external/effetune/dsp/generated/cpp/SwingPluginParams.h"
 #include "../../external/effetune/dsp/generated/cpp/SoundFontPlayerPluginParams.h"
 #include "../../external/effetune/dsp/generated/cpp/IRReverbPluginParams.h"
 #include "../../external/effetune/dsp/plugins/others/sfz_note_player/bank.h"
@@ -10187,16 +10189,17 @@ void testLinkedMultiParameterBatchIsOneHostGroupEdit() {
   // produce from a single drag.
   constexpr std::size_t kLinkedChannels = 8;
   const auto panelPlugin = [](const char *volumes) {
-    constexpr std::size_t kPackedParameterCount = 79;
+    using Params = effetune::generated::MultiChannelPanelPluginParams;
     std::string packedParameters = "0";
-    for (std::size_t index = 1; index < kPackedParameterCount; ++index) {
+    for (std::size_t index = 1; index < Params::kFloatCount; ++index) {
       packedParameters += ",0";
     }
     return std::string{R"({"id":81,"type":"MultiChannelPanelPlugin",)"
                        R"("name":"Multi Channel Panel","enabled":true,)"
                        R"("parameters":{"v":)"} +
            volumes + R"(,"d":[0,0,0,0,0,0,0,0]},"wasmParams":[)" +
-           packedParameters + R"(],"wasmParamsHash":2638026937})";
+           packedParameters + R"(],"wasmParamsHash":)" +
+           std::to_string(Params::kHash) + "}";
   };
   const auto installed = choc::json::parse(processor->handleUiMessage(
       std::string{R"({"type":"pipeline/rebuild","payload":{"pipeline":"A",)"
@@ -12313,6 +12316,28 @@ void testInstrumentBusAndDefaultPipeline() {
 }
 #endif
 
+void testSwingHostTail() {
+  auto processor = std::make_unique<EffeTuneProcessor>();
+  expect(processor->initialize(nullptr) == kResultOk, "initialize Swing tail fixture");
+  auto processSetup = setup(48000, 64);
+  expect(processor->setupProcessing(processSetup) == kResultOk, "prepare Swing tail fixture");
+  const auto request = [&](const std::string &message) {
+    return choc::json::parse(processor->handleUiMessage(message))["ok"].getBool();
+  };
+  expect(request(R"({"type":"os/set","payload":{"factor":2,"phase":"linear","quality":"medium"}})"),
+         "oversample Swing");
+  expect(request(std::string{R"({"type":"pipeline/rebuild","payload":{"plugins":[{"id":55,"type":"SwingPlugin","name":"Swing","enabled":true,"parameters":{},"wasmParams":[12.5,0,0],"wasmParamsHash":)"} +
+                 std::to_string(effetune::generated::SwingPluginParams::kHash) + "}]}}"),
+         "install Swing");
+  const auto latency = processor->getLatencySamples();
+  expect(PluginProcessorTestAccess::enginePipelineLatency(*processor) == 26880 &&
+             latency >= 13440 && processor->getTailSamples() == latency + 12480,
+         "Swing adds 260 ms of host-rate tail beyond its 280 ms latency");
+  expect(request(R"({"type":"pipeline/masterBypass","payload":{"value":true}})") &&
+             processor->getTailSamples() == latency, "master bypass leaves only compensated latency");
+  expect(processor->terminate() == kResultOk, "terminate Swing tail fixture");
+}
+
 void testSfzEventDetectionRefreshesHostLatency() {
   auto processor = std::make_unique<EffeTuneProcessor>();
   expect(processor->initialize(nullptr) == kResultOk, "initialize SFZ detection latency fixture");
@@ -12374,6 +12399,7 @@ int main() {
     testInstrumentBusAndDefaultPipeline();
 #endif
     testSfzEventDetectionRefreshesHostLatency();
+    testSwingHostTail();
     testContextualExecutionAdmissionSurvivesEngineContextChanges();
     testConcurrentHostContextChangeWinsPluginUpdateAdmission();
     testOversamplingFailureRestoresPreviousPlayableGeneration();

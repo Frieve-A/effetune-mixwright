@@ -1,6 +1,7 @@
 #include "bridge/message_router.h"
 #include "bridge/state_codec.h"
 #include "engine/automation_binding.h"
+#include "engine/automation_catalog.h"
 
 #include "choc/text/choc_JSON.h"
 
@@ -425,6 +426,67 @@ void testStateCodecUsesPipelineParametersAsValueAuthority() {
          "restored runtime current is derived from the pipeline target, not binding JSON");
 }
 
+void testBindingNormalizationMigration() {
+  const auto legacy = R"({
+    "appVersion":"0.22.0",
+    "pipelineA":[
+      {"id":1,"name":"Pitch","type":"JustIntonationPlugin","parameters":{"md":"Minor"}},
+      {"id":2,"name":"Tape","type":"CassetteArtifactsPlugin","parameters":{"wf":0.6}},
+      {"id":3,"name":"Pitch","type":"JustIntonationPlugin","parameters":{"md":"Minor"}},
+      {"id":4,"name":"Tape","type":"CassetteArtifactsPlugin","parameters":{"wf":0.6}}
+    ],
+    "automation":{"bindings":[
+      {"slot":0,"pluginId":1,"pluginType":"JustIntonationPlugin","parameterKey":"md","future":7},
+      {"slot":1,"pluginId":2,"pluginType":"CassetteArtifactsPlugin","parameterKey":"wf"}
+    ]}
+  })";
+  PluginStateDocument document;
+  expect(StateCodec::decode(legacy, document), "decode pre-expansion bindings");
+  const auto targets = eligibleAutomationTargets(document);
+  expect(bindSlot(document, targets, {'A', 3, "JustIntonationPlugin", "md", 0}) == 2u &&
+             bindSlot(document, targets, {'A', 4, "CassetteArtifactsPlugin", "wf", 0}) == 3u,
+         "new lanes can coexist with old lanes");
+  AutomationBindingRegistry registry;
+  (void)registry.reconcile(document, targets);
+  const auto encoded = StateCodec::encode(document);
+  expect(encoded.find("future") != std::string::npos && StateCodec::decode(encoded, document),
+         "mixed lanes and extra fields survive resaving");
+  (void)registry.reconcile(document, eligibleAutomationTargets(document));
+  expect(registry.activeSlots().size() == 4, "restore all four lanes");
+  const auto &oldMode = *registry.slot(0);
+  const auto &newMode = *registry.slot(2);
+  expect(oldMode.stepCount == 1 && oldMode.defaultNormalized == 0.0 &&
+             oldMode.currentNormalized == 1.0 && newMode.stepCount == 2 &&
+             newMode.defaultNormalized == 1.0 && newMode.currentNormalized == 0.5,
+         "mode metadata and current position follow the original lane range");
+  expectNear(registry.slot(1)->currentNormalized, 0.6, 1e-6, "original flutter position");
+  expectNear(registry.slot(1)->defaultNormalized, 0.2, 1e-6, "original flutter default");
+  expectNear(registry.slot(3)->currentNormalized, 0.2, 1e-6, "expanded flutter position");
+  expect(denormalizeAutomationPackedValue(oldMode, 1.0) == 1.0f &&
+             denormalizeAutomationPackedValue(newMode, 1.0) == 2.0f &&
+             automationEnumValueName(oldMode.identity, 1) == "Minor" &&
+             automationEnumValueName(newMode.identity, 2) == "Auto" &&
+             denormalizeAutomationPackedValue(*registry.slot(1), 0.5) == 0.5f &&
+             denormalizeAutomationPackedValue(*registry.slot(3), 0.5) == 1.5f,
+         "DSP values and displayed names match each lane generation");
+  for (const auto slot : registry.activeSlots()) {
+    expect(applyAutomationValue(document, *registry.binding(slot), slot % 2 ? 0.5 : 1.0),
+           "apply lane to persistent state");
+  }
+  const auto &plugins = document.pipelineA.plugins;
+  expect(choc::json::parse(plugins[0].parametersJson)["md"].get<std::string>() == "Minor" &&
+             choc::json::parse(plugins[2].parametersJson)["md"].get<std::string>() == "Auto" &&
+             choc::json::parse(plugins[1].parametersJson)["wf"].get<double>() == 0.5 &&
+             choc::json::parse(plugins[3].parametersJson)["wf"].get<double>() == 1.5,
+         "persistent values agree with DSP");
+  const auto before = StateCodec::encode(document);
+  const auto corrupt = R"({"pipelineA":[],"automation":{"bindings":[{
+    "slot":0,"pluginId":1,"pluginType":"JustIntonationPlugin","parameterKey":"md",
+    "normalizationVersion":"bad"}]}})";
+  expect(!StateCodec::decode(corrupt, document) && StateCodec::encode(document) == before,
+         "invalid lane version cannot replace project state");
+}
+
 void testStateCodecRejectsBindingsOutsideTheFixedBank() {
   PluginStateDocument maximum;
   maximum.pipelineA.plugins = {plugin(21)};
@@ -526,6 +588,7 @@ int main() {
     testHostGateFixtureState();
 #endif
     testStateCodecUsesPipelineParametersAsValueAuthority();
+    testBindingNormalizationMigration();
     testStateCodecRejectsBindingsOutsideTheFixedBank();
     testPresetMergeKeepsProjectBindingsAndAddsNewTargets();
     testLegacyIdAllocationStartsAfterAutomationWatermark();

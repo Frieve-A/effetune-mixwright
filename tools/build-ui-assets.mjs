@@ -72,9 +72,11 @@ const effectLabelLocales = {
     '总延迟：{samples} 个采样', 'CPU：平均 {average}%', '将效果拖到此处以构建效果管道'
   ]
 };
+const roomReverbRestoreHint = 'In Settings > Backup / Restore, restore an EffeTune preset with its impulse response, then load the preset.';
 const vstLocaleAdditions = {
   en: {
     'diagnostics.mixwrightCollectFailed': 'Diagnostic information could not be collected. Close this dialog and try again.',
+    'roomTuningReverb.mixwrightRestore': roomReverbRestoreHint,
     'roomEq.action.import': 'Import\u2026',
     'roomEq.import.corrected':
       'Export the original measurement from the desktop app and try again.',
@@ -85,6 +87,7 @@ const vstLocaleAdditions = {
   },
   ja: {
     'diagnostics.mixwrightCollectFailed': '診断情報を収集できませんでした。この画面を閉じて、もう一度お試しください。',
+    'roomTuningReverb.mixwrightRestore': '設定の「バックアップ／復元」でEffeTuneのプリセットとインパルス応答を復元し、プリセットを読み込んでください。',
     'roomEq.action.import': '測定をインポート\u2026',
     'roomEq.import.corrected':
       '補正前の測定が必要です。デスクトップアプリで元の測定をエクスポートしてから、もう一度お試しください。',
@@ -1541,6 +1544,21 @@ if (configIntegration.split(networkSettingsImport).length !== 2 ||
 configIntegration = configIntegration.replace(networkSettingsImport, '')
   .replace(networkSettingsConstruction, '  const networkSettings = null;')
   .replace(networkSettingsRefresh, 'await Promise.all([refreshOpenHomeStatus(), refreshAirPlayStatus()]);');
+// These controls use the standalone DLNA transport, which is excluded from the plug-in.
+for (const section of [
+  /import \{ DLNA_RATES \} from '\.\.\/network-music\/live-protocol\.js';\n/,
+  /        <div class="offline-output-row">\n          <label for="network-output-rate"[\s\S]*?\n        <\/div>\n/,
+  /        <div class="offline-output-row">\n          <label for="network-output-depth"[\s\S]*?\n        <\/div>\n/,
+  /    const rate = document\.getElementById\('network-output-rate'\);[\s\S]*?\n    \}\n/,
+  /    const rateLabel = document\.getElementById\('network-output-rate-label'\);[\s\S]*?\n    \}\n/,
+  /  document\.getElementById\('network-output-(?:rate|depth)'\)\?\.addEventListener\('change', e =>\n    applyNetworkOutputConfiguration\(\{ (?:sampleRate|bitDepth): Number\(e\.target\.value\) \}\)\);\n/g
+]) {
+  const matches = configIntegration.match(section);
+  if (matches?.length !== (section.global ? 2 : 1)) {
+    throw new Error(`Unable to locate excluded DLNA settings: ${section}`);
+  }
+  configIntegration = configIntegration.replace(section, '');
+}
 const libraryConfigImport = `import {
   MUSIC_LIBRARY_STARTUP_VIEWS,
   normalizeMusicLibraryStartupView
@@ -1580,6 +1598,31 @@ const startupChoices = "const startupViews = supportsBrowser ? ['effects', 'libr
 if (!configIntegration.includes(startupChoices)) throw new Error('Unable to locate Browser startup choices');
 configIntegration = configIntegration.replace(startupChoices, "const startupViews = ['effects', 'visualizer'];");
 await writeFile(configIntegrationPath, configIntegration, 'utf8');
+
+const roomTuningReverbPath = path.join(output, 'plugins', 'reverb', 'room_tuning_reverb.js');
+let roomTuningReverb = await readText(roomTuningReverbPath);
+// Like the browser extension, Mixwright loads a saved IR through preset state.
+// Room selection requires the standalone app's Room Tuning screen and project store.
+for (const [original, replacement] of [
+  [/        if \(this\._hasPlayback\(\) && !window\.location\.protocol\.endsWith\('-extension:'\)\) \{[\s\S]*?\n        \}\n(?=        const dry =)/, ''],
+  [/    _resetRoomSelection\(\) \{[\s\S]*?(?=    _disposeUI\(\) \{)/, ''],
+  ['        this._resetRoomSelection?.();\n', ''],
+  [/        const busy = state === 'generating' \|\| state === 'preparing';\n        if \(ui\?\.select\) \{[\s\S]*?\n        \}\n/, ''],
+  ["        if (error || ui?.failed) parts.push(this._roomError(error || 'roomMissing'));", '        if (error) parts.push(this._roomError(error));'],
+  ["const status = error || ui?.failed ? 'error'", "const status = error ? 'error'"],
+  [/        else if \(ui\?\.empty\)[^\n]*\n        else if \(ui && !ui\.select && !this\.ir\)[^\n]*/,
+    "        else if (ui && !this.ir) parts.push(this._roomError('mixwrightRestore'));"],
+  ['return translated && translated !== errorId ? translated : ({',
+    `return translated && translated !== errorId ? translated : ({\n            mixwrightRestore: ${JSON.stringify(roomReverbRestoreHint)},`],
+  ["status.style.cssText = 'white-space: nowrap; line-height: 1.4em; height: 1.4em; overflow-x: auto; scrollbar-width: none;';",
+    "status.style.cssText = 'line-height: 1.4em; overflow-wrap: anywhere;';"]
+]) {
+  if (original instanceof RegExp ? !original.test(roomTuningReverb) : roomTuningReverb.split(original).length !== 2) {
+    throw new Error(`Unable to locate the Room Tuning Reverb UI: ${original}`);
+  }
+  roomTuningReverb = roomTuningReverb.replace(original, replacement);
+}
+await writeFile(roomTuningReverbPath, roomTuningReverb, 'utf8');
 
 const clipboardPath = path.join(output, 'js', 'ui', 'pipeline', 'clipboard-manager.js');
 let clipboard = await readText(clipboardPath);

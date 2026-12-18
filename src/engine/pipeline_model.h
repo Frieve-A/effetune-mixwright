@@ -96,6 +96,9 @@ struct AutomationBindingState {
   std::uint32_t elementIndex = 0;
   AutomationBindingLifecycle lifecycle = AutomationBindingLifecycle::dormant;
   std::string extraJson = "{}";
+  // Unversioned lanes predate the range changes in 0.23. A project can
+  // contain both generations, even when appVersion still names an old build.
+  std::uint32_t normalizationVersion = 2;
 };
 
 struct AutomationState {
@@ -107,7 +110,7 @@ struct AutomationState {
 
 struct PluginStateDocument {
   std::uint32_t formatVersion = 1;
-  std::string appVersion = "0.22.0";
+  std::string appVersion = "0.23.0";
   PipelineState pipelineA;
   PipelineState pipelineB;
   bool pipelineBInitialized = false;

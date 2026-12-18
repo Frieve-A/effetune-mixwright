@@ -1931,6 +1931,28 @@ int main(const int argc, char **argv) {
               let panel = plugin.createUI();
               let result;
               try {
+                const { saveRoomIr } = await import('./js/ir-library/room-tuning-ir.js');
+                const impulse = new Float32Array(4800);
+                impulse[48] = 0.5;
+                const ir = await saveRoomIr({ channels: [impulse, impulse], sampleRate: 48000 });
+                if (!ir) throw new Error('Unable to store the room impulse');
+                const room = window.pluginManager.createPlugin('Room Tuning Reverb');
+                const speakers = window.pluginManager.createPlugin('Speaker Virtualizer');
+                const effects = [room, speakers, window.pluginManager.createPlugin('Mode Swap'),
+                  window.pluginManager.createPlugin('Swing')];
+                try {
+                  manager.updateCurrentPipeline(effects);
+                  if (await manager.rebuildPipeline()) throw new Error('New effects pipeline rebuild failed');
+                  room.setParameters({ ir, roomName: 'Studio', roomLayout: 'plan' });
+                  const deadline = Date.now() + 30000;
+                  while (room.appliedRoom?.ir !== ir || speakers._assetState !== 3) {
+                    if (room.roomIrStatus.error || speakers._statusState === 'error' || Date.now() >= deadline)
+                      throw new Error(`Room and speaker filters: ${room._statusMessage} / ${speakers._statusMessage}`);
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                  }
+                } finally {
+                  for (const effect of effects) effect.cleanup();
+                }
                 manager.updateCurrentPipeline([plugin]);
                 if (await manager.rebuildPipeline()) throw new Error('IR pipeline rebuild failed');
                 plugin.setParameters({ cr: 'half', dc: true });

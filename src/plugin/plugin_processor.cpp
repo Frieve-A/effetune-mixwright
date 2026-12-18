@@ -1663,6 +1663,10 @@ tresult PLUGIN_API EffeTuneProcessor::getParamValueByString(
     // below, and the index is the public value there too.
     const auto index = automationEnumValueIndex(target->identity, typed);
     if (index.has_value()) {
+      // The current catalog can name values added after this lane was bound.
+      if (*index > static_cast<std::uint32_t>(target->stepCount)) {
+        return kResultFalse;
+      }
       publicValue = static_cast<double>(*index);
     }
   }
@@ -4955,11 +4959,29 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request,
     if (!diagnosticsOnly) serviceLatencyUpdates();
     const auto context = readHostContext();
     OversamplingSettings oversampling;
+    auto result = choc::value::createObject({});
     {
       std::scoped_lock stateLock(stateMutex_);
       oversampling = state_.oversampling;
+      // A restore reloads the page. Include dormant lanes too, since undo
+      // can reactivate them without another startup handshake.
+      if (message.startupHandshake) {
+        auto ranges = choc::value::createEmptyArray();
+        for (const auto &binding : state_.automation.bindings) {
+          AutomationTargetDescriptor range;
+          if (!applyBindingNormalization(binding, range)) {
+            continue;
+          }
+          ranges.addArrayElement(choc::value::createObject(
+              {}, "pipeline", std::string(1, binding.pipeline),
+              "pluginId", static_cast<std::int64_t>(binding.pluginId),
+              "pluginType", binding.pluginType, "parameterKey", binding.parameterKey,
+              "elementIndex", static_cast<std::int64_t>(binding.elementIndex),
+              "maximum", range.maximum, "stepCount", range.stepCount));
+        }
+        result.addMember("automationRanges", std::move(ranges));
+      }
     }
-    auto result = choc::value::createObject({});
     result.addMember("ok", true);
     result.addMember("sampleRate", context.sampleRate);
     result.addMember("engineSampleRate", context.engineSampleRate);

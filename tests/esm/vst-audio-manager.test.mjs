@@ -3438,6 +3438,54 @@ test('the deltas one packet carries for a plug-in cost a single parameter write'
   assert.equal(other.parameters[descriptors[0].field], descriptors[0].default);
 });
 
+test('restored lane ranges govern playback, first edits and packed UI updates', async () => {
+  const { context, hostCalls, port } = createNativePort();
+  const start = source.indexOf('  applyHostAutomationDeltas(');
+  const end = source.indexOf('\n  async synchronizeNativeContext(', start);
+  vm.runInNewContext(`this.Manager = class {${source.slice(start, end)}\n};`, context);
+  const plugin = (id, type, parameters) => ({
+    id, type, parameters,
+    getParameters() { return { ...this.parameters }; },
+    setParameters(update) { Object.assign(this.parameters, update); },
+    getWorkletPluginData(values) {
+      return { id, type, parameters: values, wasmParams: new Float32Array([values.wf || 0]) };
+    }
+  });
+  const mode = plugin(1, 'JustIntonationPlugin', { md: 'Major' });
+  const tape = plugin(2, 'CassetteArtifactsPlugin', { wf: 0.2 });
+  const current = plugin(3, tape.type, { wf: 0.2 });
+  const manager = Object.assign(new context.Manager(), port.owner, {
+    pipelineA: [mode, tape, current], hostAutomationApplyDepth: 0, nativePort: port
+  });
+  delete manager.applyHostAutomationDeltas;
+  port.owner = manager;
+  const lane = (target, parameterKey, stepCount) => ({
+    pipeline: 'A', pluginId: target.id, pluginType: target.type,
+    parameterKey, elementIndex: 0, maximum: 1, stepCount
+  });
+  const ranges = [lane(mode, 'md', 1), lane(tape, 'wf', 0)];
+  port.restoreAutomationRanges(ranges);
+  for (const target of manager.pipelineA) port.rememberAdoptedPlugin('A', target);
+  mode.parameters.md = 'Minor';
+  tape.parameters.wf = current.parameters.wf = 0.75;
+  for (const target of manager.pipelineA) await port.postMessage({ type: 'updatePlugin', plugin: target });
+  assert.deepEqual(automationEditPayloads(hostCalls).map(edit => edit.normalized), [1, 0.75, 0.25]);
+  const delta = ({ maximum, stepCount, ...identity }, normalized) => ({ ...identity, normalized });
+  manager.applyHostAutomationDeltas([delta(ranges[0], 1), delta(ranges[1], 0.5)]);
+  assert.equal(mode.parameters.md, 'Minor');
+  assert.equal(tape.parameters.wf, 0.5);
+  assert.equal(port.collectAutomationEdits('A', tape).length, 0);
+  mode.parameters.md = 'Auto';
+  tape.parameters.wf = 2;
+  await port.postMessage({ type: 'updatePlugins', plugins: manager.pipelineA });
+  assert.equal(mode.parameters.md, 'Minor');
+  assert.equal(tape.parameters.wf, 1);
+  const bulk = hostCalls.find(call => call.type === 'pipeline/rebuild').payload;
+  assert.equal(bulk.plugins[1].parameters.wf, 1);
+  assert.equal(bulk.plugins[1].wasmParams[0], 1);
+  assert.deepEqual(Array.from(bulk.automationEdits, edit => edit.normalized), [1]);
+});
+
 test('public enum and bool automation survive gestures and host reflection', async () => {
   const { context, hostCalls, port } = createNativePort();
   const classBody = source.slice(source.indexOf('  applyHostAutomationDeltas('),
@@ -3533,6 +3581,7 @@ test('host automation application suppresses the WebView update echo', () => {
   manager.hostAutomationApplyDepth = 0;
   manager.nativePort = {
     adoptedAutomationValues: new Map(),
+    automationRanges: new Map(),
     deferredHostAutomationDeltas: new Map()
   };
 
@@ -4682,9 +4731,11 @@ test('multiband automation updates selected bands without recalculating crossove
   const { context, port } = createNativePort();
   context.document.querySelector = () => null;
   context.document.getElementById = () => null;
+  const controls = await readFile(
+    path.join(projectRoot, 'external/effetune/plugins/multiband-dynamics-controls.js'), 'utf8');
   const multiband = await readFile(
     path.join(projectRoot, 'external/effetune/plugins/dynamics/multiband_compressor.js'), 'utf8');
-  vm.runInNewContext(`${pluginBaseSource}\n${multiband}
+  vm.runInNewContext(`${pluginBaseSource}\n${controls}\n${multiband}
     this.plugin = new MultibandCompressorPlugin();
     this.Manager = class { ${hostAutomationMethods} };`, context);
   const { plugin } = context;

@@ -188,6 +188,31 @@ note ranges, Mixwright reuses their note analysis where routing and timing allow
 Changing the input, note range or an intervening audio effect restores independent
 SFZ analysis.
 
+## Timing and effect compatibility
+
+**Swing** follows the DAW's tempo and quarter-note position during playback.
+The bar start anchors the grid when the host supplies it. Without a usable
+host clock, Swing uses a preceding Rhythm Analyzer on the same signal
+(40–240 BPM, click off) or detects beats from its own input. Swing adds
+280 ms of processing latency. Leave up to 260 ms more for the last shifted
+notes when exporting.
+
+**Mode Swap** switches between major and minor. **Speaker Virtualizer**
+simulates stereo speakers on headphones. Select a stereo pair for Speaker
+Virtualizer and **Room Tuning Reverb**. To use a saved room, generate its
+impulse response in EffeTune and save the preset. In Mixwright, use
+**Settings → Backup / Restore** to transfer the preset and its impulse response,
+then load the preset. Room design and impulse generation run in EffeTune.
+
+Sample-rate limits apply to the DAW rate multiplied by **Upsampling Factor**.
+If an effect reports an unsupported rate, lower that factor. For example,
+at 48 kHz, use 4× or less for Swing and Speaker Virtualizer (up to 192 kHz).
+Mode Swap also supports 352.8 and 384 kHz.
+
+Existing DAW automation lanes retain the original Just Intonation modes
+(Major and Minor) and Cassette Artifacts Wow/Flutter range (0–1%).
+New bindings also support Auto mode and Wow/Flutter up to 3%.
+
 ## Measurement-Based Correction
 
 EffeTune's desktop app and Mixwright's WebView use separate browser-storage profiles and origins.

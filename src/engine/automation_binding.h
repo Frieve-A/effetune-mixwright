@@ -118,6 +118,10 @@ bindAutomationTarget(PluginStateDocument &document,
 denormalizeAutomationPackedValue(const AutomationTargetDescriptor &target,
                                  double normalized) noexcept;
 
+// Adapt a fresh catalog target to the normalization used by the saved host lane.
+bool applyBindingNormalization(const AutomationBindingState &binding,
+                               AutomationTargetDescriptor &target) noexcept;
+
 // Writes a packed catalog parameter into the plug-in parametersJson.
 [[nodiscard]] bool applyAutomationNormalizedValue(PluginStateDocument &document,
                                                   const AutomationBindingState &binding,

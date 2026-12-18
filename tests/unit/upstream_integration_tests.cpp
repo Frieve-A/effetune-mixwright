@@ -9,6 +9,7 @@
 #include "PhaseSelectEqPluginParams.h"
 #include "AnalogMeterPluginParams.h"
 #include "RhythmAnalyzerPluginParams.h"
+#include "SwingPluginParams.h"
 #include "TonalBalanceEQPluginParams.h"
 #include "FiveBandPEQPluginParams.h"
 #include "JustIntonationPluginParams.h"
@@ -1300,6 +1301,203 @@ void testSoundFontHostMidiAndReplay() {
          "restoring the saved mixer keeps the former XG drum part melodic");
 }
 
+void testSwingTransport() {
+  using Swing = effetune::generated::SwingPluginParams;
+  auto engine = std::make_unique<EngineHost>();
+  std::string error;
+  expect(engine->prepare(48000, 2, 512, EngineHost::kDefaultTelemetryBytes, &error), "prepare Swing");
+  // The first Swing is neutral but delays the second one's input by 280 ms.
+  PipelineState pipeline;
+  pipeline.plugins = {{1, "Swing", true}, {2, "Swing", true}};
+  expect(engine->rebuild(pipeline, {
+      {1, "SwingPlugin", packedFixture(Swing{0, 0, 0}), Swing::kHash, {}, 0, {}},
+      {2, "SwingPlugin", packedFixture(Swing{12.5f, 0, 0}), Swing::kHash, {}, 0, {}}}, &error),
+      "build delayed Swing");
+  constexpr unsigned delay = 2 * 13440;
+  expect(engine->pipelineLatency() == delay && engine->convolutionTailFrames() == 2 * 12480,
+         "serial Swing tails add independently of latency");
+  constexpr unsigned playing = ET_HOST_TRANSPORT_PLAYING | ET_HOST_TRANSPORT_POSITION_VALID |
+                               ET_HOST_TRANSPORT_TEMPO_VALID | ET_HOST_TRANSPORT_BAR_START_VALID;
+  unsigned elapsed = 0;
+  const auto render = [&](unsigned flags, double start, unsigned beat, unsigned shift,
+                          bool bypass = false) {
+    std::vector<float> signal(72000);
+    signal[beat / 2] = signal[beat + beat / 2] = 1.f;
+    auto right = signal;
+    EngineHost::ProcessBatch batch;
+    expect(engine->beginProcessBatch(batch), "begin sliced Swing render");
+    bool ok = true;
+    {
+      effetune::allocation_guard::Scope guard;
+      for (unsigned offset = 0; offset < signal.size() && ok;) {
+        const auto count = std::min<unsigned>(317, static_cast<unsigned>(signal.size()) - offset);
+        const et_host_transport transport{flags, 60. * 48000. / beat, start + double(offset) / beat,
+                                          start + (offset < beat ? -3. : 1.), 4, 4};
+        float *channels[]{signal.data() + offset, right.data() + offset};
+        ok = batch.processChunk(channels, channels, 2, count, (elapsed + offset) / 48000.,
+                                bypass, {}, flags ? &transport : nullptr);
+        offset += count;
+      }
+      ok = batch.finish() && ok;
+    }
+    elapsed += static_cast<unsigned>(signal.size());
+    expect(ok, "Swing clock changes allocate nothing");
+    for (auto input : {beat / 2, beat + beat / 2})
+      expect(signal[(bypass ? 0 : delay) + input + shift] > .5f, "Swing follows the delayed input's offbeats");
+  };
+  render(playing, -.75, 24000, 3000);
+  render(playing, 10.5, 16000, 2000);
+  render(playing & ~ET_HOST_TRANSPORT_PLAYING, 15., 16000, 0);
+  render(playing, 0., 24000, 3000);
+  render(playing, 3., 24000, 0, true);
+  render(0, 0., 24000, 0);
+  pipeline.plugins[1].enabled = false;
+  expect(engine->updateDescriptor(pipeline, &error) && engine->convolutionTailFrames() == 12480,
+         "disabled Swing contributes no tail");
+  pipeline.plugins[0].outputBus = 1;
+  expect(engine->updateDescriptor(pipeline, &error) && engine->convolutionTailFrames() == 0,
+         "an unreturned send contributes no Swing tail");
+}
+
+void testSwingTempoAndMeter() {
+  using Swing = effetune::generated::SwingPluginParams;
+  auto engine = std::make_unique<EngineHost>();
+  std::string error;
+  expect(engine->prepare(48000, 2, 2048, EngineHost::kDefaultTelemetryBytes, &error), "prepare Swing ramp");
+  PipelineState pipeline;
+  pipeline.plugins = {{1, "Swing", true}};
+  expect(engine->rebuild(pipeline, {
+      {1, "SwingPlugin", packedFixture(Swing{12.5f, 0, 0}), Swing::kHash, {}, 0, {}}}, &error),
+      "build single Swing");
+  constexpr unsigned flags = ET_HOST_TRANSPORT_PLAYING | ET_HOST_TRANSPORT_POSITION_VALID |
+                             ET_HOST_TRANSPORT_TEMPO_VALID;
+  const auto render = [&](double slope, unsigned block, unsigned slice) {
+    engine->reset();
+    std::vector<float> signal(81920), right(signal);
+    std::array<unsigned, 3> offbeats{};
+    unsigned count = 0;
+    double ppq = 0.;
+    bool ok = true;
+    {
+      effetune::allocation_guard::Scope guard;
+      for (unsigned head = 0; head < signal.size() && ok; head += block) {
+        const auto bpm = 120. + slope * (head / block);
+        const auto step = bpm / (60. * 48000.);
+        if (count < offbeats.size() && ppq + block * step > count + .5) {
+          const auto at = head + static_cast<unsigned>(std::round((count + .5 - ppq) / step));
+          offbeats[count++] = at;
+          signal[at] = right[at] = 1.f;
+        }
+        EngineHost::ProcessBatch batch;
+        ok = engine->beginProcessBatch(batch);
+        for (unsigned offset = 0; offset < block && ok; offset += slice) {
+          const auto i = head + offset;
+          const et_host_transport context{flags, bpm, ppq + offset * step, 0., 4, 4};
+          float *channels[]{signal.data() + i, right.data() + i};
+          ok = batch.processChunk(channels, channels, 2, slice, i / 48000., false, {}, &context);
+        }
+        ok = batch.finish() && ok;
+        // The host integrates the linear ramp between block timestamps.
+        ppq += block * (bpm + .5 * slope) / (60. * 48000.);
+      }
+    }
+    expect(ok && count == offbeats.size(), "render all three offbeats without allocation");
+    std::array<std::ptrdiff_t, 3> shifts{};
+    for (unsigned i = 0; i < offbeats.size(); ++i) {
+      const auto dry = signal.begin() + offbeats[i] + 13440;
+      const auto peak = std::max_element(dry - 300, dry + 5000);
+      shifts[i] = peak - dry;
+      expect(*peak > .5f && (slope == 0. ? shifts[i] == 3000 : shifts[i] > 2700 && shifts[i] < 3300),
+             "single Swing moves each offbeat throughout steady and changing tempo");
+    }
+    if (slope != 0.)
+      expect(slope > 0. ? shifts.back() < 3000 : shifts.back() > 3000, "Swing tracks the tempo direction");
+    return shifts;
+  };
+  for (double slope : {0., .01, -.01}) render(slope, 128, 128);
+  for (double slope : {.25, -.25}) {
+    const auto whole = render(slope, 2048, 2048);
+    expect(render(slope, 2048, 8) == whole, "automation slices preserve Swing timing during tempo ramps");
+  }
+
+  constexpr unsigned meterFlags = flags | ET_HOST_TRANSPORT_BAR_START_VALID |
+                                  ET_HOST_TRANSPORT_TIME_SIGNATURE_VALID;
+  for (unsigned slice : {2048u, 32u}) {
+    engine->reset();
+    std::vector<float> signal(204800);
+    for (unsigned input : {60000u, 72000u, 84000u, 96000u, 168000u, 180000u}) signal[input] = 1.f;
+    auto right = signal;
+    bool ok = true;
+    {
+      effetune::allocation_guard::Scope guard;
+      for (unsigned head = 0; head < signal.size() && ok; head += 2048) {
+        EngineHost::ProcessBatch batch;
+        ok = engine->beginProcessBatch(batch);
+        for (unsigned i = head; i < head + 2048 && ok; i += slice) {
+          const et_host_transport context{meterFlags, 120., i / 24000., 3.5 * (head / 84000), 7, 8};
+          float *channels[]{signal.data() + i, right.data() + i};
+          ok = batch.processChunk(channels, channels, 2, slice, i / 48000., false, {}, &context);
+        }
+        ok = batch.finish() && ok;
+      }
+    }
+    expect(ok, "render 7/8 Swing without allocation");
+    for (unsigned input : {72000u, 84000u, 168000u})
+      expect(signal[13440 + input] > .5f, "7/8 Swing leaves the partial quarter and downbeats in place");
+    for (unsigned input : {60000u, 96000u, 180000u})
+      expect(signal[13440 + input + 3000] > .5f, "7/8 Swing shifts offbeats on both sides of a bar line");
+  }
+}
+
+void testSwingAnalysisSharing() {
+  using Rhythm = effetune::generated::RhythmAnalyzerPluginParams;
+  using Swing = effetune::generated::SwingPluginParams;
+  auto engine = std::make_unique<EngineHost>();
+  std::string error;
+  expect(engine->prepare(48000, 2, 128, EngineHost::kDefaultTelemetryBytes, &error),
+         "prepare Swing analysis routing");
+  const PluginState rhythm{1, "Rhythm Analyzer", true}, swing{3, "Swing", true};
+  PipelineState pipeline;
+  pipeline.plugins = {rhythm, {2, "Rhythm Analyzer", true}, swing};
+  expect(engine->rebuild(pipeline, {
+      {1, "RhythmAnalyzerPlugin", packedFixture(Rhythm{40, 240, 0, 1}), Rhythm::kHash, {}, 0, {}},
+      {2, "RhythmAnalyzerPlugin", packedFixture(Rhythm{60, 240, 0, 0}), Rhythm::kHash, {}, 0, {}},
+      {3, "SwingPlugin", packedFixture(Swing{12.5f, 0, 0}), Swing::kHash, {}, 0, {}},
+      {4, "VolumePlugin", {-6}, engine->kernels().at("VolumePlugin").paramsHash, {}, 0, {}}}, &error),
+      "build Swing analysis routing");
+  std::array<float, 128> left{}, right{};
+  float *channels[]{left.data(), right.data()};
+  double time = 0.;
+  const auto render = [&](unsigned source, Rhythm params, bool bypass = false) {
+    EngineHost::ResolvedParameterTarget target;
+    EngineHost::ProcessBatch batch;
+    expect(engine->beginProcessBatch(batch) && batch.resolveParameterTarget(2, Rhythm::kHash, target),
+           "resolve Swing rhythm source");
+    bool ok;
+    {
+      effetune::allocation_guard::Scope guard;
+      ok = batch.stageParameters(target, packedFixtureArray(params)) &&
+           batch.processChunk(channels, 2, 128, time, bypass) && batch.finish();
+    }
+    time += 128. / 48000.;
+    expect(ok && EngineHostTestAccess::analysisSource(*engine, 3, source),
+           "Swing uses the nearest compatible analysis of the same audio");
+  };
+  render(1, {60, 240, 0, 0});
+  render(2, {40, 240, 0, 0});
+  render(1, {40, 180, 0, 0});
+  render(0, {40, 240, 1, 0});
+  render(0, {40, 240, 0, 0}, true);
+  render(2, {40, 240, 0, 0});
+  pipeline.plugins = {rhythm, {4, "Volume", true}, swing};
+  expect(engine->updateDescriptor(pipeline, &error), "insert audio writer before Swing");
+  render(0, {40, 240, 0, 0});
+  pipeline.plugins = {rhythm, swing};
+  pipeline.plugins.front().channel = "1";
+  expect(engine->updateDescriptor(pipeline, &error), "change Rhythm Analyzer channel");
+  render(0, {40, 240, 0, 0});
+}
+
 void testNoteAnalysisSharing() {
   auto engine = std::make_unique<EngineHost>();
   std::string error;
@@ -1639,6 +1837,9 @@ int main() {
     testSoundFontHostMidiAndReplay();
     testPreparedSfzAssetsAndPreview();
     testNoteAnalysisSharing();
+    testSwingTransport();
+    testSwingTempoAndMeter();
+    testSwingAnalysisSharing();
     testBackupExport();
     std::cout << "Upstream integration tests passed\n";
   } catch (const std::exception &error) {

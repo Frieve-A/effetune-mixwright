@@ -498,6 +498,26 @@ automationEnumValueIndex(const AutomationTargetIdentity &identity,
   return std::nullopt;
 }
 
+bool applyBindingNormalization(const AutomationBindingState &binding,
+                               AutomationTargetDescriptor &target) noexcept {
+  if (binding.normalizationVersion != 1 || binding.elementIndex != 0) {
+    return false;
+  }
+  // Both original ranges were [0, 1]. Recover the public value from the
+  // expanded zero-based catalog range before projecting it onto the old lane.
+  if (binding.pluginType == "JustIntonationPlugin" && binding.parameterKey == "md") {
+    target.stepCount = 1;
+    target.defaultNormalized = 0.0; // Major
+  } else if (binding.pluginType == "CassetteArtifactsPlugin" && binding.parameterKey == "wf") {
+    target.defaultNormalized *= target.maximum;
+  } else {
+    return false;
+  }
+  target.currentNormalized = std::min(1.0, target.currentNormalized * target.maximum);
+  target.maximum = 1.0;
+  return true;
+}
+
 bool applyAutomationNormalizedValue(PluginStateDocument &document,
                                     const AutomationBindingState &binding,
                                     const double normalized) {
@@ -530,6 +550,7 @@ bool applyAutomationNormalizedValue(PluginStateDocument &document,
   conversion.step = descriptor->step;
   conversion.transform = valueTransform(descriptor->transform);
   conversion.transformReference = descriptor->transformReference;
+  applyBindingNormalization(binding, conversion);
   const auto packed = denormalizeAutomationPackedValue(conversion, normalized);
   if (!packed.has_value()) {
     return false;

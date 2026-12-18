@@ -141,13 +141,19 @@ function normalizedAutomationToStorage(descriptor, normalizedValue) {
 // The single enumeration of a plug-in's automation targets. Baseline seeding and
 // change detection must observe exactly the same set: a target seeded by only one
 // of them either loses its first gesture or emits one the user never made.
-function automationTargets(plugin) {
+function automationTargets(plugin, pipeline, ranges) {
   const parameters = plugin.parameters || {};
-  const targets = (DSP_AUTOMATION_CATALOG[plugin.type] || []).map(descriptor => ({
-    descriptor,
-    normalized: storageAutomationToNormalized(
-      descriptor, readAutomationPlain(parameters, descriptor))
-  }));
+  const targets = (DSP_AUTOMATION_CATALOG[plugin.type] || []).map(descriptor => {
+    const range = ranges.size && ranges.get(
+      automationIdentity(pipeline, plugin.id, plugin.type, descriptor));
+    const plain = readAutomationPlain(parameters, descriptor);
+    const outsideRange = range && (descriptor.kind === 'enum'
+      ? descriptor.values.indexOf(plain) > range.stepCount : plain > range.maximum);
+    return {
+      descriptor, outsideRange,
+      normalized: outsideRange ? 1 : storageAutomationToNormalized(range || descriptor, plain)
+    };
+  });
   targets.push({
     descriptor: NODE_ENABLE_DESCRIPTOR,
     normalized: plugin.enabled === false ? 0 : 1
@@ -217,6 +223,7 @@ class NativePort {
     this.assetResidents = new Map();
     this.nextStreamGeneration = 0;
     this.adoptedAutomationValues = new Map();
+    this.automationRanges = new Map();
     this.deferredHostAutomationDeltas = new Map();
     this.pendingPluginUpdates = new Map();
     this.spectrumTaps = new Map();
@@ -666,8 +673,21 @@ class NativePort {
       });
   }
 
+  restoreAutomationRanges(ranges) {
+    this.automationRanges.clear();
+    for (const range of ranges) {
+      const descriptor = DSP_AUTOMATION_CATALOG[range.pluginType]?.find(candidate =>
+        candidate.key === range.parameterKey && candidate.element === range.elementIndex);
+      if (!descriptor) continue;
+      this.automationRanges.set(automationDeltaIdentity(range), {
+        ...descriptor, maximum: range.maximum, stepCount: range.stepCount,
+        ...(descriptor.kind === 'enum' && { default: descriptor.values[0] })
+      });
+    }
+  }
+
   rememberAdoptedPlugin(pipeline, plugin) {
-    for (const { descriptor, normalized } of automationTargets(plugin)) {
+    for (const { descriptor, normalized } of automationTargets(plugin, pipeline, this.automationRanges)) {
       this.adoptedAutomationValues.set(
         automationIdentity(pipeline, plugin.id, plugin.type, descriptor), normalized);
     }
@@ -675,14 +695,11 @@ class NativePort {
 
   collectAutomationEdits(pipeline, plugin) {
     const edits = [];
-    for (const { descriptor, normalized } of automationTargets(plugin)) {
+    const targets = automationTargets(plugin, pipeline, this.automationRanges);
+    for (const { descriptor, normalized, outsideRange } of targets) {
       const identity = automationIdentity(pipeline, plugin.id, plugin.type, descriptor);
       const adopted = this.adoptedAutomationValues.get(identity);
-      if (adopted === undefined) {
-        this.adoptedAutomationValues.set(identity, normalized);
-        continue;
-      }
-      if (Object.is(normalized, adopted)) continue;
+      if (!outsideRange && Object.is(normalized, adopted)) continue;
       const target = {
         pipeline,
         pluginId: plugin.id,
@@ -690,6 +707,17 @@ class NativePort {
         parameterKey: descriptor.key,
         elementIndex: descriptor.element
       };
+      if (outsideRange) {
+        // The upstream control also offers values the saved lane cannot
+        // represent. Keep the live control and packed bulk image on its limit.
+        this.owner.applyHostAutomationDelta({ ...target, normalized });
+        Object.assign(plugin, this.serializeQueuedPlugin(pipeline, plugin.id));
+        if (Object.is(normalized, adopted)) continue;
+      }
+      if (adopted === undefined) {
+        this.adoptedAutomationValues.set(identity, normalized);
+        continue;
+      }
       // The value is adopted where the change is detected, not where an answer
       // for it comes back. The native side takes the user's value whichever way
       // the host answers, so the moment the edit is issued both sides hold it.
@@ -1315,6 +1343,7 @@ export class AudioManager extends BrowserAudioManager {
       const info = await window.__effetuneHostCall('host/getInfo', {
         startup: true, nowPlayingRevision: 0, lyricsRevision: 0
       });
+      if (info.automationRanges) this.nativePort.restoreAutomationRanges(info.automationRanges);
       this.applyNativeNowPlaying(info);
       this.applyNativeLyrics(info);
       this.applyNativeHostTransport(info);
@@ -1890,7 +1919,9 @@ export class AudioManager extends BrowserAudioManager {
         continue;
       }
       this.nativePort.deferredHostAutomationDeltas.delete(identity);
-      resolved.push({ delta, descriptor, identity });
+      resolved.push({
+        delta, descriptor: this.nativePort.automationRanges.get(identity) || descriptor, identity
+      });
     }
     if (resolved.length === 0) return false;
     // Only send the automated fields. Replaying unrelated controls can

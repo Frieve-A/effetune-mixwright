@@ -848,9 +848,9 @@ test('Visualizer startup preference opens once without changing host pipeline st
 
 test('startup navigation waits for native readiness and settles before revealing the view', async () => {
   const appSource = await assetText('js/app.js');
-  const uiSource = await assetText('js/ui-manager.js');
-  const method = (source, name) => {
-    const match = source.match(new RegExp(`    (?:async )?${name}\\([^\\n]*\\) \\{[\\s\\S]*?\\n    \\}`));
+  const { UIManager } = await assetModule('js/ui-manager.js');
+  const method = name => {
+    const match = appSource.match(new RegExp(`    (?:async )?${name}\\([^\\n]*\\) \\{[\\s\\S]*?\\n    \\}`));
     assert.ok(match, `Missing ${name}`);
     return match[0];
   };
@@ -901,15 +901,14 @@ test('startup navigation waits for native readiness and settles before revealing
         displayAppVersion: async () => {}, waitForStylesheets: async () => {},
         requestAnimationFrame: callback => queueMicrotask(callback) };
       vm.runInNewContext(`this.App = class { ${['initialize', 'applyStartupViewPreference',
-        'openConfiguredStartupView'].map(name => method(appSource, name)).join('\n')} };
-        this.Navigation = class { ${method(uiSource, 'showVisualizerView')} };`, context, {
+        'openConfiguredStartupView'].map(method).join('\n')} };`, context, {
         filename: path.join(assets, 'js/app.js'),
         importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
       });
-      const uiManager = Object.assign(new context.Navigation(), {
+      const uiManager = Object.assign(Object.create(UIManager.prototype), {
         updateLoadingProgress() {}, initPluginList() {}, initDragAndDrop() {}, initAudio() {},
         updatePipelineUI() {}, isDoubleBlindActive: () => false, hideLibraryView() {},
-        updateViewSwitchButtons() {}, setError: message => assert.fail(message),
+        setError: message => assert.fail(message),
         async ensureVisualizerView() {
           openedStatuses.push(sources.getStatus());
           await viewReady.promise;
@@ -1006,6 +1005,8 @@ test('bundled settings persist supported choices and restore rejected edits', as
       window.SpectrumOverlay = { setSettings: settings => applied.push(['spectrum', settings]) };
       await showConfigDialog(true, {});
       assert.equal(document.getElementById('startup-view-browser'), null);
+      assert.equal(document.getElementById('network-output-rate'), null);
+      assert.equal(document.getElementById('network-output-depth'), null);
       const theme = document.getElementById('theme-select');
       assert.deepEqual(theme.children.map(option => option.value), ['graphite', 'paper', 'midnight', 'ember', 'mint']);
       const sound = document.getElementById('frequency-preview-sound');
@@ -1805,6 +1806,69 @@ test('Room EQ imports the original measurement and rejects corrected exports bef
   assert.deepEqual(stored.map(entry => entry.name), ['Original']);
 });
 
+test('Room Tuning Reverb prepares saved room presets without room generation controls', async t => {
+  const script = 'plugins/reverb/room_tuning_reverb.js';
+  const { applySerializedState, getSerializablePluginStateShort } =
+    await assetModule('js/utils/serialization-utils.js');
+  const { references } = await assetModule('js/user-data-backup/portable.js');
+  const { emitPreparedIr } = await assetModule('js/ir-library/ir-preparation.js');
+  const { bindNumberInput } = await assetModule('js/ui/range-fill.js');
+  const saved = { nm: 'Room Tuning Reverb', ir: '123456789abcdef012345678', roomName: 'Studio', roomLayout: 'plan',
+    dw: -6, de: false, dl: -3, pd: 20 };
+  const reads = [];
+  const window = {
+    location: { protocol: 'https:' },
+    irLibraryService: {
+      async resolveDecodedPcm(id, sampleRate, { roomTuningOriginal }) {
+        reads.push({ id, sampleRate, roomTuningOriginal });
+        return { sampleRate, channels: [Float32Array.of(0, 1, 0, 0), Float32Array.of(0, 0.5, 0, 0)] };
+      }
+    }
+  };
+  const document = {
+    createElement: tag => Object.assign(new Element(tag), {
+      style: {},
+      querySelectorAll(selector) { return flatten(this).filter(node => node.tagName.toLowerCase() === selector); }
+    })
+  };
+  const previous = { window: globalThis.window, Worker: globalThis.Worker };
+  t.after(() => Object.assign(globalThis, previous));
+  globalThis.window = window;
+  globalThis.Worker = class extends EventTarget {
+    postMessage({ id, request }) {
+      this.dispatchEvent(new MessageEvent('message', { data: { id, result: emitPreparedIr(request) } }));
+    }
+    terminate() {}
+  };
+  const context = vm.createContext({ window, document, console, clearTimeout, ArrayBuffer,
+    bindEffeTuneNumberInput: bindNumberInput,
+    MutationObserver: class { observe() {} disconnect() {} } });
+  vm.runInContext(await assetText('plugins/plugin-base.js'), context);
+  vm.runInContext(await assetText(script), context, {
+    filename: path.join(assets, script), importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
+  });
+  const plugin = new window.RoomTuningReverbPlugin();
+  const editor = plugin.createUI();
+  assert.deepEqual(flatten(editor).filter(node => node.tagName === 'LABEL').map(node => node.textContent),
+    ['Wet Level (dB):', 'Dry:', 'Dry Level (dB):', 'Pre Delay (ms):']);
+  assert.equal(flatten(editor).some(node => node.tagName === 'SELECT' || node.tagName === 'BUTTON'), false);
+  const status = byClass(editor, 'ir-reverb-status');
+  assert.match(status.textContent, /Settings > Backup \/ Restore.*EffeTune preset with its impulse response/);
+  const [{ id, kind, required }] = references({ kind: 'pipeline', data: { plugins: [saved] } });
+  assert.deepEqual({ id, kind, required }, { id: saved.ir, kind: 'ir', required: true });
+
+  applySerializedState(plugin, saved);
+  await until(() => plugin.getWasmAssets().has(0) || plugin.roomIrStatus.state === 'error');
+  assert.deepEqual(reads, [{ id: saved.ir, sampleRate: 48000, roomTuningOriginal: true }]);
+  const descriptor = plugin.getWasmAssets().get(0);
+  assert.ok(descriptor?.payload.byteLength > 0, `Saved IR preparation failed: ${status.textContent}`);
+  plugin.onWasmAssetState(0, 3, plugin.getWasmAssetOperationRevision(0));
+  assert.equal(status.textContent, 'Active: Plan · Studio');
+  const serialized = getSerializablePluginStateShort(plugin);
+  for (const [key, value] of Object.entries(saved)) assert.equal(serialized[key], value, key);
+  assert.ok(editor.children[2].querySelectorAll('input').every(input => input.disabled));
+});
+
 test('bundled ElectronIntegration constructs with the VST subscription surface', async () => {
   const context = await bootstrap(async () => ({ ok: true }));
   const source = (await assetText('js/electron-integration.js'))
@@ -1814,25 +1878,18 @@ test('bundled ElectronIntegration constructs with the VST subscription surface',
   assert.equal(typeof context.window.electronAPI.onBackupRestore(() => {}), 'function');
 });
 
-test('Effects and Visualizer buttons navigate through shared upstream view transitions', async () => {
+test('Effects and Visualizer buttons navigate through shared upstream view transitions', async t => {
+  const { UIManager } = await assetModule('js/ui-manager.js');
   const context = await bootstrap(async () => ({ ok: true }));
-  const source = await assetText('js/ui-manager.js');
-  const method = name => {
-    const match = source.match(new RegExp(`    (?:async )?${name}\\([^\\n]*\\) \\{[\\s\\S]*?\\n    \\}`));
-    assert.ok(match, `Missing ${name}`);
-    return match[0];
-  };
-  vm.runInNewContext(`class Navigation { ${['initOpenLibraryButton', 'showVisualizerView',
-    'showEffectPipelineView', 'updateViewSwitchButtons'].map(method).join('\n')} }
-    this.navigation = new Navigation();`, context);
+  const previous = globalThis.document;
+  t.after(() => { globalThis.document = previous; });
+  globalThis.document = context.document;
   const effects = new Element('button');
   const visualizer = new Element('button');
   context.document.getElementById = id => ({ effectPipelineButton: effects, visualizerButton: visualizer })[id];
   let visible = false;
-  const navigation = context.navigation;
-  Object.assign(navigation, {
+  const navigation = Object.assign(Object.create(UIManager.prototype), {
     isDoubleBlindActive: () => false,
-    async ensureVisualizerView() { return this.visualizerView; },
     hideLibraryView() {},
     visualizerView: { initialized: Promise.resolve(), layout: {},
       show() { visible = true; }, hide() { visible = false; }, updateVisibility() {} }

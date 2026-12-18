@@ -99,6 +99,12 @@ const requiredFiles = [
   'plugins/plugins.txt',
   'plugins/lofi/vinyl_simulator.css',
   'plugins/lofi/vinyl_simulator.js',
+  'plugins/modulation/mode_swap.js',
+  'plugins/modulation/swing.js',
+  'plugins/reverb/room_tuning_reverb.js',
+  'plugins/spatial/speaker_virtualizer.css',
+  'plugins/spatial/speaker_virtualizer.js',
+  'js/ir-library/room-tuning-ir.js',
   'plugins/sfz-instrument.js',
   'plugins/others/soundfont_player.js',
   'js/sf2/source.js',
@@ -186,9 +192,11 @@ const productBrandingSources = [
 const localesPath = path.join(assets, 'js', 'locales');
 for (const localeFile of await readdir(localesPath)) {
   if (!localeFile.endsWith('.json5')) continue;
+  const locale = await readFile(path.join(localesPath, localeFile), 'utf8');
   productBrandingSources.push([
     `locale ${localeFile}`,
-    await readFile(path.join(localesPath, localeFile), 'utf8')
+    // The restore instructions name EffeTune as the source of the backup.
+    locale.replace(/^\s*"roomTuningReverb\.mixwrightRestore": "[^\n]*",?$/m, '')
   ]);
 }
 for (const [label, source] of productBrandingSources) {
@@ -322,6 +330,16 @@ if (!pluginList.includes(
 if (/\b(?:NetworkSendPlugin|NetworkReceivePlugin)\b/.test(pluginList)) {
   throw new Error('The VST effect catalog exposes desktop-only Live Audio Send/Receive');
 }
+for (const entry of [
+  'modulation/mode_swap: Mode Swap | Modulation | ModeSwapPlugin',
+  'modulation/swing: Swing | Modulation | SwingPlugin',
+  'reverb/room_tuning_reverb: Room Tuning Reverb | Reverb | RoomTuningReverbPlugin',
+  'spatial/speaker_virtualizer: Speaker Virtualizer | Spatial | SpeakerVirtualizerPlugin | css'
+]) {
+  if (!pluginList.split(/\r?\n/).includes(entry)) {
+    throw new Error(`The VST effect catalog is missing ${entry}`);
+  }
+}
 if (!html.includes("connect-src 'self' blob: https://raw.githubusercontent.com/jaakkopasanen/AutoEq/;") ||
     !pluginList.includes('| HeadphoneEQPlugin |') || !pluginList.includes('| SpeakerDistortionCorrectionPlugin |')) {
   throw new Error('Headphone EQ model lookup or distortion correction is missing from the packaged UI');
@@ -401,6 +419,9 @@ if (!configIntegration.includes("const categories = ['general', 'startup', 'disp
     !configIntegration.includes('${Object.keys(categoryPanels).map(category => `') ||
     !configIntegration.includes('id="config-panel-${category}" hidden>')) {
   throw new Error('The VST settings navigation exposes unsupported standalone categories');
+}
+if (/DLNA_RATES|network-music\/|network-output-(?:rate|depth)\b/.test(configIntegration)) {
+  throw new Error('The VST configuration dialog retains standalone DLNA output settings');
 }
 if (bootstrap.includes('.pipeline-header-right')) {
   throw new Error('The VST shim overrides the upstream pipeline header alignment');

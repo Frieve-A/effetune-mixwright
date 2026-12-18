@@ -164,6 +164,7 @@ AutomationReconcileResult AutomationBindingRegistry::reconcile(
                binding.slot < kAutomationSlotCount) {
       lifecycle = AutomationBindingLifecycle::active;
       slots_[binding.slot] = *target;
+      applyBindingNormalization(binding, *slots_[binding.slot]);
     }
     if (binding.lifecycle != lifecycle) {
       binding.lifecycle = lifecycle;

@@ -401,6 +401,70 @@ void writeUint32(std::uint8_t *bytes, const std::uint32_t value) noexcept {
 
 } // namespace
 
+bool EngineHost::stageSwingTransport(InstanceEntry &entry, const et_host_transport *transport,
+                                     std::uint32_t frames, std::uint32_t blockFrames) noexcept {
+  auto &clock = entry.swingClock;
+  constexpr auto required = ET_HOST_TRANSPORT_PLAYING | ET_HOST_TRANSPORT_TEMPO_VALID |
+                            ET_HOST_TRANSPORT_POSITION_VALID;
+  if (transport && (transport->flags & required) == required &&
+      std::isfinite(transport->tempo_bpm) && transport->tempo_bpm > 0. &&
+      std::isfinite(transport->ppq_position)) {
+    Engine::PipelineTapLatency tap;
+    if (!engine_->pipelineTapLatency(entry.instance, tap)) {
+      clock = {};
+      return true; // Inactive node.
+    }
+    // Tap latency counts from the input tap to the pipeline output.
+    const auto delay = engine_->pipelineLatency() - tap.input;
+    const auto speed = transport->tempo_bpm / 60.;
+    const auto step = speed / sampleRate_;
+    const auto hostPpq = transport->ppq_position;
+    const auto ppq = hostPpq - delay * step;
+    if (step > 0. && std::isfinite(ppq)) {
+      // Automation slices extrapolate a single host timestamp. The next
+      // timestamp can include a tempo ramp over the entire preceding block.
+      const auto ramp = clock.blockFrames * (step - clock.step);
+      const auto error = hostPpq - clock.expectedPpq;
+      const bool continuous = clock.blockFrames && clock.inputDelay == delay &&
+          error >= std::min(0., ramp) - step && error <= std::max(0., ramp) + step;
+      const auto beat = clock.nextBeat;
+      clock.expectedPpq = hostPpq + frames * step;
+      clock.step = step;
+      clock.blockFrames = blockFrames;
+      clock.inputDelay = delay;
+      // Each changed speed restarts Swing's grid. Let the current quarter
+      // finish, then apply the new speed on the exact in-block beat frame.
+      const auto offset = continuous ? std::max(0., std::floor((beat - ppq) / step + .5)) : 0.;
+      if (offset >= frames) return true;
+      const auto anchor = continuous ? beat : ppq;
+      const auto end = ppq + (frames - .5) * step;
+      double shift = 0.;
+      if ((transport->flags & ET_HOST_TRANSPORT_BAR_START_VALID) &&
+          std::isfinite(transport->bar_start_ppq)) {
+        auto bar = transport->bar_start_ppq;
+        if ((transport->flags & ET_HOST_TRANSPORT_TIME_SIGNATURE_VALID) &&
+            transport->time_signature_numerator && transport->time_signature_denominator) {
+          const auto length = 4. * transport->time_signature_numerator / transport->time_signature_denominator;
+          // Locate the bar at the delayed input. At the last incomplete
+          // quarter, align to the next downbeat before a warp can cross it.
+          bar += std::floor((end - bar) / length) * length;
+          if (end - bar >= std::floor(length)) bar += length;
+        }
+        shift = std::ceil(bar) - bar;
+      }
+      clock.nextBeat = std::ceil(end + shift) - shift;
+      // A whole-beat offset keeps preroll nonnegative on the MIDI timeline.
+      constexpr double span = 1048576.;
+      const auto seconds = span + std::fmod(anchor + shift, span);
+      return engine_->setInstanceMidiTransport(entry.instance, static_cast<std::uint64_t>(offset),
+          seconds, speed, 3. * span, ET_MIDI_TRANSPORT_ENABLED | ET_MIDI_TRANSPORT_PLAYING) == ET_OK;
+    }
+  }
+  // Explicitly release the previous clock so shared or local detection resumes.
+  clock = {};
+  return engine_->setInstanceMidiTransport(entry.instance, 0, 0., 1., 0., 0) == ET_OK;
+}
+
 EngineHost::EngineHost()
     : latencyUpdate_(std::make_unique<LatencyUpdateStorage>()),
       telemetry_(std::make_unique<TelemetryStorage>()) {
@@ -515,6 +579,7 @@ void EngineHost::reset() {
     for (auto &[id, entry] : instances_) {
       (void)id;
       entry.midiRendering = false;
+      entry.swingClock = {};
       restoreSoundFontMixerUnlocked(entry);
     }
     refreshCircuitFaultsUnlocked();
@@ -732,6 +797,15 @@ bool EngineHost::rebuild(const PipelineState &pipeline,
       instanceEntry.analysisRole = AnalysisRole::consumer;
     } else if (runtime.type == "RhythmAnalyzerPlugin") {
       instanceEntry.analysisRole = AnalysisRole::rhythm;
+    } else if (runtime.type == "SwingPlugin" && !runtime.contextuallyBypassed) {
+      instanceEntry.analysisRole = AnalysisRole::swing;
+      constexpr et_midi_transport_point point{0., 0., 0., 60., 4, 4};
+      if (!keepInstance && engine_->setInstanceMidiTransportMap(instance, &point, 1) != ET_OK) {
+        engine_->destroyInstance(instance);
+        clearInstancesUnlocked();
+        setError(error, "Unable to prepare Swing transport");
+        return false;
+      }
     } else if (std::find(std::begin(kPureDisplayDspTypes), std::end(kPureDisplayDspTypes),
                          runtime.type) != std::end(kPureDisplayDspTypes)) {
       instanceEntry.analysisRole = AnalysisRole::display;
@@ -1050,11 +1124,13 @@ bool EngineHost::stageFloatsUnlocked(InstanceEntry &entry,
       rememberRange(params);
     } else if (entry.analysisRole == AnalysisRole::rhythm &&
                packed.size() == generated::RhythmAnalyzerPluginParams::kFloatCount) {
-      constexpr auto clickOffset = offsetof(generated::RhythmAnalyzerPluginParams, metronomeClick) /
-                                   sizeof(float);
-      const auto click = packed[clickOffset] > 0.5f;
-      if (entry.metronomeClick != click) {
+      generated::RhythmAnalyzerPluginParams params;
+      std::memcpy(&params, packed.data(), sizeof(params));
+      const auto click = params.metronomeClick > 0.5f;
+      const auto defaultRange = params.minimumBpm == 40.f && params.maximumBpm == 240.f;
+      if (entry.metronomeClick != click || entry.defaultRhythmRange != defaultRange) {
         entry.metronomeClick = click;
+        entry.defaultRhythmRange = defaultRange;
         analysisSourcesDirty_ = true;
       }
     }
@@ -1596,6 +1672,10 @@ bool EngineHost::applyCommandUnlocked(const AudioCommand &command,
     return false;
   case AudioCommandType::reset:
     analysisSourcesDirty_ = true;
+    for (auto &[id, entry] : instances_) {
+      (void)id;
+      entry.swingClock = {};
+    }
     return engine_->reset() == ET_OK;
   case AudioCommandType::resetInstance: {
     const auto found = instances_.find(command.logicalId);
@@ -1603,6 +1683,7 @@ bool EngineHost::applyCommandUnlocked(const AudioCommand &command,
     if (found == instances_.end() || found->second.paramsHash != command.paramsHash ||
         found->second.contextuallyBypassed) return true;
     analysisSourcesDirty_ = true;
+    found->second.swingClock = {};
     return engine_->resetInstance(found->second.instance) == ET_OK;
   }
   case AudioCommandType::soundFontMidiControl:
@@ -1882,6 +1963,13 @@ bool EngineHost::ProcessBatch::processChunk(const float *const *input, float *co
       offsetof(generated::TonalBalanceEQPluginParams, measurementPaused) / sizeof(float);
   for (auto &[logicalId, entry] : host_->instances_) {
     (void)logicalId;
+    if (entry.analysisRole == AnalysisRole::swing &&
+        !host_->stageSwingTransport(entry, masterBypass ? nullptr : transport,
+                                    frameCount, blockFrames_ + frameCount)) {
+      host_->recordProcessFailure(ProcessError::commandRejected);
+      failed_ = true;
+      return false;
+    }
     if (!entry.measurementParameters.empty() &&
         entry.measurementParameters[pauseOffset] !=
             (host_->frequencyPreviewActive_ ? 1.0f : 0.0f) &&
@@ -1934,6 +2022,7 @@ bool EngineHost::ProcessBatch::processChunk(const float *const *input, float *co
                 sizeof(float) * frameCount);
   }
   host_->processedFrames_ += frameCount;
+  blockFrames_ += frameCount;
   host_->mixerProcessedFrames_ += frameCount;
   return true;
 }
@@ -1983,6 +2072,7 @@ bool EngineHost::beginProcessBatch(
     return false;
   }
   batch.host_ = this;
+  batch.blockFrames_ = 0;
   // Asset preparation becomes active from processPipeline(), so its latency
   // must be observed at block housekeeping until it reaches a terminal state.
   batch.latencyDirty_ = assetPreparationLatencyPolling_;
@@ -2200,50 +2290,47 @@ bool EngineHost::refreshAnalysisSourcesUnlocked(const std::uint32_t channels,
     (void)id;
     entry.pendingAnalysisSource = 0;
   }
-  // Match findNoteAnalysisSources() against the descriptor actually being rendered.
+  // Match findUpstreamAnalysisSource() against the descriptor actually being rendered.
   // Control-side edits and a pending latency plan cannot change this audio-owned view.
-  InstanceEntry *producer = nullptr;
-  const std::uint8_t *producerNode = nullptr;
-  bool inputUnchanged = false;
   if (!masterBypass && validDescriptor(activeDescriptor_.data(), activeDescriptorByteCount_)) {
     const auto nodeCount = readUint32(activeDescriptor_.data() + 4u);
+    const auto *nodes = activeDescriptor_.data() + kPipelineDescriptorHeaderBytes;
     for (std::uint32_t index = 0; index < nodeCount; ++index) {
-      const auto *node = activeDescriptor_.data() + kPipelineDescriptorHeaderBytes +
-                         index * kPipelineDescriptorNodeBytes;
+      const auto *node = nodes + index * kPipelineDescriptorNodeBytes;
       auto *entry = analysisNodes_[index];
-      if (node[4] == 0 || node[8] == 0 || entry == nullptr) continue;
-      if (entry->analysisRole == AnalysisRole::consumer && !entry->contextuallyBypassed &&
-          producer != nullptr && !producer->contextuallyBypassed && inputUnchanged &&
-          producerNode[5] == node[5] && producerNode[7] == node[7] &&
-          producer->minimumMidi == entry->minimumMidi &&
-          producer->maximumMidi == entry->maximumMidi) {
-        const auto spec = static_cast<std::int8_t>(node[7]);
-        const auto requiredChannels = spec == -2 ? channels : spec == -1 ? 2u :
-            spec >= 16 ? static_cast<std::uint32_t>(spec - 16) * 2u + 2u :
-                         static_cast<std::uint32_t>(spec) + 1u;
-        effetune::Engine::PipelineTapLatency sourceTiming, consumerTiming;
-        if (requiredChannels <= channels &&
-            engine_->pipelineTapLatency(producer->instance, sourceTiming) &&
-            engine_->pipelineTapLatency(entry->instance, consumerTiming) &&
-            sourceTiming.input == consumerTiming.input) {
-          entry->pendingAnalysisSource = producer->instance;
+      if (!entry || entry->contextuallyBypassed || !midiNodeRuns(node, channels)) continue;
+      const bool swing = entry->analysisRole == AnalysisRole::swing;
+      if (!swing && entry->analysisRole != AnalysisRole::consumer) continue;
+      const auto role = swing ? AnalysisRole::rhythm : AnalysisRole::producer;
+      for (auto previous = index; previous > 0;) {
+        const auto *source = analysisNodes_[--previous];
+        const auto *upstream = nodes + previous * kPipelineDescriptorNodeBytes;
+        if (!source || !upstream[4] || !upstream[8]) continue;
+        if (source->analysisRole == role) {
+          const bool compatible = swing ? source->defaultRhythmRange && !source->metronomeClick :
+              source->minimumMidi == entry->minimumMidi && source->maximumMidi == entry->maximumMidi;
+          if (compatible && !source->contextuallyBypassed &&
+              upstream[5] == node[5] && upstream[7] == node[7]) {
+            Engine::PipelineTapLatency sourceTiming, consumerTiming;
+            if (engine_->pipelineTapLatency(source->instance, sourceTiming) &&
+                engine_->pipelineTapLatency(entry->instance, consumerTiming) &&
+                sourceTiming.input == consumerTiming.input)
+              entry->pendingAnalysisSource = source->instance;
+            break;
+          }
+          if (!swing) break; // SFZ only considers the nearest Note Spectrogram.
         }
-      }
-      if (entry->analysisRole == AnalysisRole::producer) {
-        // An incompatible nearest producer must not expose an older candidate.
-        producer = entry;
-        producerNode = node;
-        inputUnchanged = true;
-      } else if (producer != nullptr && node[6] == producerNode[5]) {
-        const auto pureDisplay = entry->analysisRole == AnalysisRole::display ||
-            (entry->analysisRole == AnalysisRole::rhythm && !entry->metronomeClick);
-        if (node[5] != node[6] || !pureDisplay) inputUnchanged = false;
+        const auto pureDisplay = source->analysisRole == AnalysisRole::display ||
+            source->analysisRole == AnalysisRole::producer ||
+            (source->analysisRole == AnalysisRole::rhythm && !source->metronomeClick);
+        if (upstream[6] == node[5] && (upstream[5] != upstream[6] || !pureDisplay)) break;
       }
     }
   }
   for (auto &[id, entry] : instances_) {
     (void)id;
-    if (entry.analysisRole != AnalysisRole::consumer || entry.contextuallyBypassed ||
+    if ((entry.analysisRole != AnalysisRole::consumer && entry.analysisRole != AnalysisRole::swing) ||
+        entry.contextuallyBypassed ||
         entry.analysisSource == entry.pendingAnalysisSource) continue;
     if (engine_->setInstanceAnalysisSource(entry.instance, entry.pendingAnalysisSource) != ET_OK)
       return false;
@@ -2306,6 +2393,9 @@ bool EngineHost::refreshLatencyUnlocked(bool *instanceLatencyChanged) noexcept {
     auto tail = tails[inputBus];
     if (entry && entry->impulseTailFrames)
       tail += std::uint64_t{entry->impulseTailFrames} + entry->preDelayFrames;
+    // SwingPlugin.getOfflineTailSeconds() excludes its fixed pipeline latency.
+    if (entry && entry->analysisRole == AnalysisRole::swing)
+      tail += static_cast<std::uint32_t>(std::ceil(sampleRate_ * 260. / 1000.));
     tails[outputBus] = std::max(tails[outputBus], tail);
     const auto instanceLatency = engine_->instanceLatency(readUint32(node));
     observedInstanceLatencies_[index] = instanceLatency;
