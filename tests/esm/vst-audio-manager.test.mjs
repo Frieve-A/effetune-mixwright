@@ -1467,7 +1467,7 @@ test('native performance status drives the upstream latency and CPU events', () 
     'legacy native responses publish the total latency consumed by the upstream UI');
 });
 
-test('native execution states use the upstream validated worklet route', () => {
+test('native execution states carry the engine rate for F0 Saturation latency through the worklet route', async () => {
   const methodStart = source.indexOf('  applyNativeExecutionStates(states)');
   const methodEnd = source.indexOf('\n  async rebuildPipeline()', methodStart);
   assert.notEqual(methodStart, -1, 'native execution-state adapter is missing');
@@ -1479,13 +1479,15 @@ test('native execution states use the upstream validated worklet route', () => {
   const nativeNode = {};
   Object.assign(manager, {
     nativeNode,
+    audioContext: { sampleRate: 96000 },
+    hostTransport: { sampleRate: 48000 },
     nativeExecutionStateGeneration: 3,
     _resetDspExecutionStateSnapshot() { messages.push({ reset: true }); },
     handleWorkletMessage(event, node) { messages.push({ data: event.data, node }); }
   });
 
   manager.applyNativeExecutionStates([
-    { pluginId: 17, pluginType: 'AMRadioSimulatorPlugin', state: 'active' },
+    { pluginId: 17, pluginType: 'F0SaturationPlugin', state: 'active' },
     {
       pluginId: 18,
       pluginType: 'SWRadioSimulatorPlugin',
@@ -1504,8 +1506,9 @@ test('native execution states use the upstream validated worklet route', () => {
       data: {
         type: 'dspExecutionState',
         pluginId: 17,
-        pluginType: 'AMRadioSimulatorPlugin',
+        pluginType: 'F0SaturationPlugin',
         state: 'active',
+        sampleRate: 96000,
         generation: 4
       },
       nativeNode: true
@@ -1516,12 +1519,20 @@ test('native execution states use the upstream validated worklet route', () => {
         pluginId: 18,
         pluginType: 'SWRadioSimulatorPlugin',
         state: 'bypassed',
+        sampleRate: 96000,
         generation: 4,
         reason: 'unsupportedSampleRate'
       },
       nativeNode: true
     }
   ]);
+
+  const window = { audioManager: manager };
+  const f0 = await readFile(path.join(projectRoot, 'external/effetune/plugins/saturation/f0_saturation.js'), 'utf8');
+  vm.runInNewContext(f0, { window, PluginBase: class { registerProcessor() {} } });
+  const effect = Object.assign(new window.F0SaturationPlugin(), { id: 17, _status: {} });
+  effect.onMessage({ ...messages[1].data, validated: true });
+  assert.equal(effect._status.textContent, 'Latency: 220.6 ms');
 });
 
 test('native Tube fault snapshots use the real upstream validator and HUD across recovery and editor lifecycle', async () => {

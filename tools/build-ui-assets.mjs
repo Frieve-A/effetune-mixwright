@@ -244,7 +244,7 @@ for (const [original, replacement] of [
     "import { waitForStylesheets } from './utils/classic-script-loader.js';"],
   [`        const AudioManagerClass = dependencies.AudioManagerClass ||
             (isAndroidHost() ? AndroidAudioManager : isIOSHost() && iosAudioDriver() === 'coreaudio' ? IOSAudioManager :
-                ['wasapi','miniaudio'].includes(window.electronAPI?.audioEngine?.startupDriver?.()) ? NativeAudioManager : AudioManager);`,
+                ['wasapi','asio','miniaudio'].includes(window.electronAPI?.audioEngine?.startupDriver?.()) ? NativeAudioManager : AudioManager);`,
     '        const AudioManagerClass = dependencies.AudioManagerClass || AudioManager;'],
   ["                if (isAndroidHost()) await import('./android/openhome.js');\n", ''],
   ["                else if (isIOSHost()) await import('./ios/openhome.js');\n", ''],
@@ -630,15 +630,14 @@ const scoreBeatModulator = `        const midi = this.modulatorKeys.beat ? this.
         // MIDI playback supplies the file's quarter-note grid; otherwise extrapolate the
         // detected beat between telemetry frames so every rendered frame moves smoothly.
         const position = midi?.hasMidi && midi.timeline ? midiBeatAt(midi.timeline, midi.position).quarter
-            : beat.period > 0 ? beat.phase + Math.max(0, performance.now() / 1000 - beat.lastTime) / beat.period : null;`;
+            : beatPositionAt(beat, performance.now() / 1000);`;
 if (visualizerSources.split(scoreBeatImport).length !== 2 || visualizerSources.split(scoreBeatModulator).length !== 2) {
   throw new Error('Unable to locate the Visualizer beat modulation source');
 }
 await writeFile(visualizerSourcesPath, visualizerSources.replace(scoreBeatImport, '')
   .replace(scoreBeatModulator, `        // Use the host beat grid when available, then fall back to the audio detector.
         const clock = this.modulatorKeys.beat ? this.audioManager.getHostBeatPresentation?.() : null;
-        const position = clock?.beat.quarter ?? (beat.period > 0
-            ? beat.phase + Math.max(0, performance.now() / 1000 - beat.lastTime) / beat.period : null);`)
+        const position = clock?.beat.quarter ?? beatPositionAt(beat, performance.now() / 1000);`)
   .replace(eventListProvider, `    getMidiEventList() {
         const presentation = this.getMidiPresentation();
         return presentation?.eventRows ? { live: true, rows: presentation.eventRows,
@@ -647,7 +646,7 @@ await writeFile(visualizerSourcesPath, visualizerSources.replace(scoreBeatImport
 
 const visualizerAnalyzerPath = path.join(output, 'js', 'visualizer', 'visualizer-analyzer-display.js');
 const visualizerAnalyzer = await readText(visualizerAnalyzerPath);
-const visualizerRhythmClock = "            const clock = midi?.sourceKind === 'midi' && midi.beat ? midi : null;";
+const visualizerRhythmClock = '            const clock = midi?.beat ? midi : null;';
 if (visualizerAnalyzer.split(visualizerRhythmClock).length !== 2) {
   throw new Error('Unable to locate the Visualizer Rhythm Analyzer clock');
 }
@@ -1623,6 +1622,30 @@ for (const [original, replacement] of [
   roomTuningReverb = roomTuningReverb.replace(original, replacement);
 }
 await writeFile(roomTuningReverbPath, roomTuningReverb, 'utf8');
+
+// Preserve wider layouts from standalone presets, but never design or stage
+// their filters for the eight-channel VST engine.
+const speakerPath = path.join(output, 'plugins', 'spatial', 'speaker_virtualizer.js');
+let speaker = await readText(speakerPath);
+const layoutSelect = "this.createSelectControl('Layout', layoutOptions, this.ly, value => this._setLayoutFromUI(value), 'ly')";
+for (const [original, replacement] of [
+  [`        speakerControls.append(
+            ${layoutSelect},`, `        const layoutControl = ${layoutSelect};
+        for (const option of layoutControl.querySelectorAll('option')) {
+            option.disabled = SPEAKER_VIRTUALIZER_LAYOUTS[option.value].length > 8;
+        }
+        speakerControls.append(
+            layoutControl,`],
+  ['return this._designGeneration === generation &&', 'return this._layoutRouting().lc <= 8 && this._designGeneration === generation &&'],
+  ['? `Speaker Virtualizer is bypassed. Set Output Channels to at least ${required} in Audio Configuration for this Layout.`',
+    `? required > 8
+                ? 'Speaker Virtualizer is bypassed. Choose a layout with at most 8 channels.'
+                : 'Speaker Virtualizer is bypassed. Choose a smaller layout or use a wider track in your DAW.'`]
+]) {
+  if (speaker.split(original).length !== 2) throw new Error(`Unable to adapt Speaker Virtualizer: ${original}`);
+  speaker = speaker.replace(original, replacement);
+}
+await writeFile(speakerPath, speaker, 'utf8');
 
 const clipboardPath = path.join(output, 'js', 'ui', 'pipeline', 'clipboard-manager.js');
 let clipboard = await readText(clipboardPath);

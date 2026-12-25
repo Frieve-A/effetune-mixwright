@@ -19,6 +19,7 @@
 #include <limits>
 #include <new>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -217,8 +218,30 @@ void addDroppedFrames(std::atomic<std::uint32_t> &destination,
   }
 }
 
+[[nodiscard]] std::uint32_t readUint32(const std::uint8_t *bytes) noexcept {
+  return static_cast<std::uint32_t>(bytes[0]) |
+         (static_cast<std::uint32_t>(bytes[1]) << 8u) |
+         (static_cast<std::uint32_t>(bytes[2]) << 16u) |
+         (static_cast<std::uint32_t>(bytes[3]) << 24u);
+}
+
 // In engine frames, excluding the separately reported group delay.
-std::uint32_t impulseTailFrames(const RuntimeAsset &asset) noexcept {
+std::uint32_t impulseTailFrames(const RuntimeAsset &asset, std::uint32_t kernelIndex) noexcept {
+  if (asset.formatTag != ET_ASSET_F32_MULTICH || !asset.frames) return 0;
+  if (asset.topology == 0u &&
+      std::string_view(registry::at(kernelIndex)->typeName) == "SpeakerVirtualizerPlugin") {
+    // SpeakerMatrix::build has validated the nested matrix and optional
+    // true-stereo room IR. They run in parallel at the engine sample rate.
+    constexpr std::size_t header = 32, pathBytes = 12;
+    if (asset.payload.size() < 2 * header) return 0;
+    const auto *matrix = asset.payload.data() + header;
+    const auto taps = readUint32(matrix + 8);
+    const auto paths = readUint32(matrix + 20);
+    const auto room = 2 * header + paths * (pathBytes + sizeof(float) * taps);
+    return room + header <= asset.payload.size()
+               ? std::max(taps, readUint32(asset.payload.data() + room + 8))
+               : taps;
+  }
   // The multichannel float container also carries sample banks and model
   // coefficients. Only the IR layouts give frames the meaning of a tap count.
   const bool impulseLayout =
@@ -226,7 +249,7 @@ std::uint32_t impulseTailFrames(const RuntimeAsset &asset) noexcept {
       (asset.topology == 2u && asset.channels == asset.processingChannels) ||    // independent
       (asset.topology == 3u && asset.channels == 4u) ||                         // true stereo
       (asset.topology == 4u && asset.pathCount != 0u);                          // matrix
-  if (asset.formatTag != ET_ASSET_F32_MULTICH || !asset.frames || !impulseLayout) return 0;
+  if (!impulseLayout) return 0;
   const auto divider = std::max(1u, asset.rateDivider);
   return (asset.frames - 1u) * divider +
       2u * static_cast<std::uint32_t>(dsp::Halfband2x::kLatency) * (divider - 1u) + 1u;
@@ -245,13 +268,6 @@ std::uint32_t impulseTailFrames(const RuntimeAsset &asset) noexcept {
          left.pathCount == right.pathCount && left.inputCount == right.inputCount &&
          left.processingChannels == right.processingChannels &&
          left.footprintBytes == right.footprintBytes && left.payload == right.payload;
-}
-
-[[nodiscard]] std::uint32_t readUint32(const std::uint8_t *bytes) noexcept {
-  return static_cast<std::uint32_t>(bytes[0]) |
-         (static_cast<std::uint32_t>(bytes[1]) << 8u) |
-         (static_cast<std::uint32_t>(bytes[2]) << 16u) |
-         (static_cast<std::uint32_t>(bytes[3]) << 24u);
 }
 
 [[nodiscard]] std::uint32_t readUint16(const std::uint8_t *bytes) noexcept {
@@ -1283,7 +1299,7 @@ bool EngineHost::stageAssetUnlocked(RuntimeAsset &asset, std::string *error) {
       setError(error, "The effect could not load the asset. Check the file and try again.");
       return false;
     }
-    found->second.impulseTailFrames = impulseTailFrames(asset);
+    found->second.impulseTailFrames = impulseTailFrames(asset, found->second.kernelIndex);
     assetPreparationLatencyPolling_ |= assetPreparationPending(
         engine_->instanceAssetState(found->second.instance, asset.slot));
     return true;
@@ -1301,7 +1317,7 @@ bool EngineHost::stageAssetUnlocked(RuntimeAsset &asset, std::string *error) {
     setError(error, "DSP asset could not be committed");
     return false;
   }
-  found->second.impulseTailFrames = impulseTailFrames(asset);
+  found->second.impulseTailFrames = impulseTailFrames(asset, found->second.kernelIndex);
   assetPreparationLatencyPolling_ = true;
   return true;
 }
@@ -1440,7 +1456,7 @@ bool EngineHost::applyAssetUpdate(PreparedAssetUpdate &pending,
   }
   const auto state = engine_->instanceAssetState(instance->second.instance, storage.asset.slot);
   const auto previousTail = std::exchange(instance->second.impulseTailFrames,
-      storage.clear ? 0u : impulseTailFrames(storage.asset));
+      storage.clear ? 0u : impulseTailFrames(storage.asset, instance->second.kernelIndex));
   current->second.replayFailed = false;
   current->second.state.store(state, std::memory_order_release);
   assetPreparationLatencyPolling_ |= assetPreparationPending(state);

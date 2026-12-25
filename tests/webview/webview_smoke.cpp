@@ -1938,9 +1938,23 @@ int main(const int argc, char **argv) {
                 if (!ir) throw new Error('Unable to store the room impulse');
                 const room = window.pluginManager.createPlugin('Room Tuning Reverb');
                 const speakers = window.pluginManager.createPlugin('Speaker Virtualizer');
+                const additions = ['F0 Saturation', 'Harmonic EQ', 'Pitch Correction', 'Tuning Meter']
+                  .map(name => window.pluginManager.createPlugin(name));
                 const effects = [room, speakers, window.pluginManager.createPlugin('Mode Swap'),
-                  window.pluginManager.createPlugin('Swing')];
+                  window.pluginManager.createPlugin('Swing'), ...additions];
                 try {
+                  for (const effect of additions) {
+                    if (!effect.createUI().querySelector('input')) throw new Error(`Missing controls for ${effect.name}`);
+                  }
+                  speakers.setSerializedParameters({ ly: '9.1.6' });
+                  const layout = speakers.createUI().querySelector('select');
+                  if (layout.value !== '9.1.6' || speakers.getSerializableParameters().ly !== layout.value ||
+                      [...layout.options].some(option => option.disabled !==
+                        (window.SpeakerVirtualizerPlugin.layouts.SPEAKER_VIRTUALIZER_LAYOUTS[option.value].length > 8)) ||
+                      await speakers._designAndStage(speakers._designGeneration) || speakers.getWasmAssets().has(0))
+                    throw new Error('Unsupported speaker layout was lost, selectable or staged');
+                  layout.value = '2.0';
+                  layout.dispatchEvent(new Event('change'));
                   manager.updateCurrentPipeline(effects);
                   if (await manager.rebuildPipeline()) throw new Error('New effects pipeline rebuild failed');
                   room.setParameters({ ir, roomName: 'Studio', roomLayout: 'plan' });
@@ -2095,23 +2109,30 @@ int main(const int argc, char **argv) {
                 if ((await deleted.list()).length !== 0 || await deleted.prepare(removedId, { decode }) !== null)
                   throw new Error('Deleted SFZ reference remains available');
                 await window.__effetuneHostCall('sfz/testSourceExists');
-                stage = 'Guitar Visualizer source and renderer';
+                stage = 'Visualizer sources and renderers';
                 const { createDefaultLayout, createItem } = await import('./js/visualizer/visualizer-model.js');
                 const { VisualizerSources } = await import('./js/visualizer/visualizer-sources.js');
                 const { VisualizerRenderer } = await import('./js/visualizer/visualizer-renderer.js');
+                const { baseType } = await import('./js/visualizer/visualizer-3d-types.js');
                 const layout = createDefaultLayout();
-                const item = createItem('guitar', 'smoke-guitar');
-                layout.items = [item];
+                const analyzers = new Map([
+                  ['guitar', 'NoteSpectrogramPlugin'], ['tuning-meter', 'TuningMeterPlugin'],
+                  ['rhythm-analyzer-3d', 'RhythmAnalyzerPlugin']
+                ]);
+                layout.items = [...analyzers.keys()].map(type => createItem(type, 'smoke-' + type));
                 sources = new VisualizerSources(window.audioManager);
                 sources.setLayout(layout);
-                if ([...sources.sources.values()][0]?.definition.type !== 'NoteSpectrogramPlugin')
-                  throw new Error('Guitar analyzer source unavailable');
                 const canvas = document.createElement('canvas');
                 canvas.width = 320; canvas.height = 180;
                 renderer = new VisualizerRenderer(canvas);
                 renderer.draw(layout, sources, null, performance.now() / 1000);
-                if (renderer.layers.get(item.id)?.display?.type !== 'guitar')
-                  throw new Error('Guitar renderer unavailable');
+                for (const item of layout.items) {
+                  const source = sources.sources.get(sources.itemKeys.get(item.id));
+                  const display = renderer.layers.get(item.id)?.display;
+                  if (source?.definition.type !== analyzers.get(item.type) ||
+                      (display?.analyzer ?? display)?.type !== baseType(item.type))
+                    throw new Error(`${item.type} analyzer source or renderer unavailable`);
+                }
                 stage = 'Edge Fade canvas mask';
                 const { applyEdgeFade } = await import('./js/visualizer/visualizer-effects.js');
                 const mask = document.createElement('canvas');

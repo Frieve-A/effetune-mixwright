@@ -69,6 +69,7 @@ struct RuntimeExecutionCapabilities {
   std::uint8_t supportedChannelModes = 0;
   bool constrainsSampleRate = false;
   bool constrainsChannelMode = false;
+  std::uint32_t minimumChannelCount = 0;
 
   [[nodiscard]] bool operator==(
       const RuntimeExecutionCapabilities &) const noexcept = default;
@@ -110,7 +111,7 @@ struct AutomationState {
 
 struct PluginStateDocument {
   std::uint32_t formatVersion = 1;
-  std::string appVersion = "0.23.0";
+  std::string appVersion = "0.24.0";
   PipelineState pipelineA;
   PipelineState pipelineB;
   bool pipelineBInitialized = false;

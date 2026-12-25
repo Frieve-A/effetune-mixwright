@@ -47,6 +47,9 @@ ExecutionContextSupport executionContextSupport(
       return ExecutionContextSupport::unsupportedSampleRate;
     }
   }
+  if (outputChannelCount < capabilities.minimumChannelCount) {
+    return ExecutionContextSupport::unsupportedChannelMode;
+  }
   if (!capabilities.constrainsChannelMode) {
     return ExecutionContextSupport::supported;
   }

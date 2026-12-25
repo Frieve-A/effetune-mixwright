@@ -1588,6 +1588,7 @@ export class AudioManager extends BrowserAudioManager {
         pluginId: state.pluginId,
         pluginType: state.pluginType,
         state: state.state,
+        sampleRate: this.audioContext?.sampleRate,
         generation
       };
       if (state.state === 'bypassed') data.reason = state.reason;

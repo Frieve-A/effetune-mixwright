@@ -44,7 +44,10 @@ stripped; it counts toward the size limit. No further U+FEFF is removed.
   readings follow the base text, for example `漢字(かんじ)`, `漢字[かんじ]`, or
   `漢字《kanji》`. Each base is a contiguous run of Han and katakana characters
   that includes a Han character. Parentheses and square brackets require a
-  kana reading. `《…》` also accepts Latin readings. Readings are limited to
+  kana reading. For bases longer than two Unicode code points, parentheses
+  mark a reading only if it contains just hiragana and optional long vowel
+  marks (`ー`). Use square brackets for katakana readings on longer bases,
+  for example `図書館[トショカン]`. `《…》` also accepts Latin readings. Readings are limited to
   32 UTF-16 code units. In enhanced LRC, keep each base and its reading within
   the same timed word.
 - `json`: the normalized pre-synced form. Map any other lyrics format (TTML,

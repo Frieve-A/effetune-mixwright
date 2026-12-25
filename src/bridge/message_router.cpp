@@ -277,6 +277,17 @@ void setError(std::string *destination, std::string value) {
     }
   }
 
+  const auto minimumChannels = value["minimumChannelCount"];
+  if (!minimumChannels.isVoid()) {
+    const auto count = minimumChannels.getWithDefault<std::int64_t>(0);
+    if (!minimumChannels.isInt() || count < 1 ||
+        count > std::numeric_limits<std::uint32_t>::max()) {
+      setError(error, "DSP minimum channel count is invalid");
+      return false;
+    }
+    destination.minimumChannelCount = static_cast<std::uint32_t>(count);
+  }
+
   const auto channelModes = value["supportedChannelModes"];
   if (!channelModes.isVoid()) {
     constexpr std::uint32_t kExecutionChannelModeCount = 4;

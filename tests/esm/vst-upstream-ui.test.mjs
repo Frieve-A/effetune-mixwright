@@ -466,11 +466,14 @@ test('Visualizer add-item choices omit player items while preserving imported it
         throw reachedChoices;
       }
     };
-    assert.throws(() => VisualizerEditor.prototype.render.call(editor), error => error === reachedChoices);
+    assert.throws(() => VisualizerEditor.prototype.buildPanels.call(editor), error => error === reachedChoices);
     assert.ok(ITEM_TYPES.includes('lyrics'), 'Lyrics remains a supported saved item type');
     assert.ok(ITEM_TYPES.includes('video'), 'Video remains a supported saved item type');
     assert.ok(choices.includes('counter'));
     assert.ok(choices.includes('lyrics'));
+    assert.ok(choices.includes('tuning-meter'));
+    const { TYPES_3D } = await assetModule('js/visualizer/visualizer-3d-types.js');
+    for (const type of Object.keys(TYPES_3D)) assert.ok(choices.includes(type), type);
     const excluded = ['video', 'playback-control', 'seek-bar', 'track-info'];
     for (const type of excluded) assert.ok(ITEM_TYPES.includes(type));
     assert.deepEqual(choices.toSorted(), ITEM_TYPES.filter(type => !excluded.includes(type)).toSorted());
@@ -1927,6 +1930,7 @@ test('VST backup export chunks binary data and cancels incomplete transfers', as
 });
 
 test('Visualizer choices match eight channels and preserve an imported wider selection', async () => {
+  const { baseType } = await assetModule('js/visualizer/visualizer-3d-types.js');
   const source = await assetText('js/visualizer/visualizer-editor.js');
   const start = source.indexOf('            const channels =');
   const end = source.indexOf('\n        }', start);
@@ -1935,7 +1939,7 @@ test('Visualizer choices match eight channels and preserve an imported wider sel
     const properties = {};
     ${source.slice(start, end)}
     return channelSelect;
-  })`);
+  })`, { baseType });
   const editor = { t: (_key, text) => text, changed() {},
     field: (_parent, _label, _kind, value, _action, options) => ({ value,
       options: options.values.map(([value]) => ({ value, disabled: false })) }) };
@@ -2098,7 +2102,7 @@ test('Visualizer modulation and the Rhythm Analyzer effect use the host beat on 
     audioManager,
     getMidiPresentation: () => null,
     modulatorKeys: { beat: true },
-    modulators: { beat: { period: 0.4, phase: 0.5, lastTime: Infinity } }
+    modulators: { beat: { period: 0.4, phase: 0.5, correction: 0.125, lastTime: Infinity } }
   };
   const modulation = () => VisualizerSources.prototype.getModulators.call(sources).beat;
   const context = vm.createContext({
@@ -2123,13 +2127,13 @@ test('Visualizer modulation and the Rhythm Analyzer effect use the host beat on 
   assert.equal(analyzer.midiClockAt(8).position, 10);
 
   presentation = null;
-  assert.equal(modulation(), 0.5 ** 2);
+  assert.equal(modulation(), 0.375 ** 2);
   analyzer.drawGraph();
   assert.equal(analyzer.midiSnapshot, null);
 });
 
 test('the Visualizer Rhythm Analyzer keeps audio telemetry and honors its host beat preference', async () => {
-  const { createAnalyzerDisplay } = await assetModule('js/visualizer/visualizer-analyzer-display.js');
+  const { createAnalyzerDisplay, createAnalyzerState } = await assetModule('js/visualizer/visualizer-analyzer-display.js');
   const { createItem } = await assetModule('js/visualizer/visualizer-model.js');
   const item = createItem('rhythm-analyzer', 'rhythm');
   const renderContext = { save() {}, translate() {}, scale() {}, restore() {} };
@@ -2148,16 +2152,25 @@ test('the Visualizer Rhythm Analyzer keeps audio telemetry and honors its host b
       drawVisualizerRhythm() {}
     } };
     const frame = { frameType: 28 };
-    const display = createAnalyzerDisplay(item, canvas, {
+    const sources = {
       audioManager: { getHostBeatPresentation: () => clock },
       getFrame: () => frame,
       getTelemetryLeadSeconds: () => 0.125,
       subscribeItem: (_, callback) => { deliverFrame = callback; }
-    });
+    };
+    const display = createAnalyzerDisplay(item, canvas, sources);
     deliverFrame(frame);
     display.draw(item, 0, canvas.width);
     assert.deepEqual(snapshots.pop(), [clock, 0.125]);
     assert.deepEqual(audioFrames, [frame]);
+
+    const item3d = createItem('rhythm-analyzer-3d', 'rhythm3d');
+    const analyzer3d = createAnalyzerState(item3d, sources);
+    analyzer3d.sync(item3d);
+    assert.deepEqual(snapshots.pop(), [clock, 0.125]);
+    item3d.params.preferMidi = false;
+    analyzer3d.sync(item3d);
+    assert.deepEqual(snapshots.pop(), [null, 0]);
 
     item.params.preferMidi = false;
     display.draw(item, 0, canvas.width);

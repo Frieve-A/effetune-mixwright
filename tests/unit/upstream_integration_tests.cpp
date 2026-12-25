@@ -15,6 +15,8 @@
 #include "JustIntonationPluginParams.h"
 #include "TubeSimulatorPluginParams.h"
 #include "NoteSpectrogramPluginParams.h"
+#include "TuningMeterPluginParams.h"
+#include "SpeakerVirtualizerPluginParams.h"
 #include "SFZNotePlayerPluginParams.h"
 #include "SoundFontPlayerPluginParams.h"
 #include "../../external/effetune/dsp/plugins/others/sfz_note_player/bank.h"
@@ -192,6 +194,58 @@ void testJustIntonationLatency() {
   }
 }
 
+void testSpeakerVirtualizerTail() {
+  using Params = effetune::generated::SpeakerVirtualizerPluginParams;
+  auto engine = std::make_unique<EngineHost>();
+  std::string error;
+  expect(engine->prepare(48000, 6, 128, EngineHost::kDefaultTelemetryBytes, &error),
+         "prepare surround speaker matrix");
+  PipelineState pipeline;
+  pipeline.plugins = {{1, "Speaker Virtualizer", true, 0, 0, "A"}};
+  const Params params{128, 16, 100, 0, 6, 3, 17, 4, .5f, 0};
+  expect(engine->rebuild(pipeline, {
+      {1, "SpeakerVirtualizerPlugin", packedFixture(params), Params::kHash, {}, 0, {}}}, &error),
+      "install speaker matrix");
+
+  // Five speakers, with LFE on channel 4 omitted from the two ear banks.
+  constexpr std::uint32_t taps = 256, paths = 10, magic = 0x31415445u;
+  for (const auto room : {0u, 512u, 128u}) {
+    std::vector<std::uint32_t> words{magic, 1, 0, 48000, 0, 0, 0, 0,
+                                     magic, paths, taps, 48000, 4, paths, 0, 0};
+    for (std::uint32_t i = 0; i < paths / 2; ++i) {
+      const auto input = i + (i >= 3);
+      words.insert(words.end(), {input, 0, i, input, 1, i + paths / 2});
+    }
+    words.resize(words.size() + paths * taps);
+    if (room) {
+      words.insert(words.end(), {magic, 4, room, 48000, 3, 0, 0, 0});
+      words.resize(words.size() + 4 * room);
+    }
+    RuntimeAsset asset;
+    asset.logicalId = asset.channels = asset.rateDivider = 1;
+    asset.formatTag = ET_ASSET_F32_MULTICH;
+    asset.frames = words[2] = static_cast<std::uint32_t>(words.size() - 8);
+    asset.headBlock = 128;
+    asset.processingChannels = 6;
+    asset.footprintBytes = 16u * 1024u * 1024u;
+    asset.payload.resize(words.size() * sizeof(std::uint32_t));
+    std::memcpy(asset.payload.data(), words.data(), asset.payload.size());
+    auto update = engine->createAssetUpdate(asset, false, &error);
+    expect(update && engine->captureAssetUpdate(*update) && EngineHost::prepareAssetUpdate(*update),
+           "prepare a validated matrix with optional room IR");
+    {
+      effetune::allocation_guard::Scope guard;
+      expect(engine->applyAssetUpdate(*update), "activate matrix without allocation");
+    }
+    engine->finishAssetUpdate(*update);
+    expect(engine->convolutionTailFrames() == std::max(taps, room),
+           "parallel speaker and room responses contribute the longer tail");
+    asset.payload[32] = 0;
+    expect(!engine->setAsset(asset, &error) && engine->convolutionTailFrames() == std::max(taps, room),
+           "an invalid nested response cannot change the resident tail");
+  }
+}
+
 void testOutputAnalyzers() {
   OutputAnalyzers analyzers;
   std::string error;
@@ -202,11 +256,12 @@ void testOutputAnalyzers() {
       {0xf0000002u, "SpectrogramPlugin", "R", {-96, 10, 0}, 0x3e6e0819u, 1},
       {0xf0000003u, "OscilloscopePlugin", "1", {.01f, 0, 0, 0, .0001f, 0, 0}, effetune::generated::OscilloscopePluginParams::kHash, 1},
       {0xf0000004u, "StereoMeterPlugin", "", {.1f}, 0xb0de3212u, 1},
-      {0xf0000005u, "NoteSpectrogramPlugin", "", packedFixture(effetune::generated::NoteSpectrogramPluginParams{60, 72, 1, 1}), effetune::generated::NoteSpectrogramPluginParams::kHash, 1},
+      {0xf0000005u, "NoteSpectrogramPlugin", "", packedFixture(effetune::generated::NoteSpectrogramPluginParams{60, 72, 1, 1, 0, 0}), effetune::generated::NoteSpectrogramPluginParams::kHash, 1},
       {0xf0000006u, "ChromaSpiralPlugin", "", {}, 0x811c9dc5u, 1},
       {0xf0000007u, "PhaseSelectEqPlugin", "", std::vector<float>(effetune::generated::PhaseSelectEqPluginParams::kFloatCount), effetune::generated::PhaseSelectEqPluginParams::kHash, 1},
       {0xf0000008u, "AnalogMeterPlugin", "", packedFixture(effetune::generated::AnalogMeterPluginParams{0, .3f, 5, 1.5f, 0, .3f, 0}), effetune::generated::AnalogMeterPluginParams::kHash, 1},
-      {0xf0000009u, "RhythmAnalyzerPlugin", "", packedFixture(effetune::generated::RhythmAnalyzerPluginParams{40, 240, 0, 1}), effetune::generated::RhythmAnalyzerPluginParams::kHash, 1}};
+      {0xf0000009u, "RhythmAnalyzerPlugin", "", packedFixture(effetune::generated::RhythmAnalyzerPluginParams{40, 240, 0, 1}), effetune::generated::RhythmAnalyzerPluginParams::kHash, 1},
+      {0xf000000au, "TuningMeterPlugin", "", packedFixture(effetune::generated::TuningMeterPluginParams{440, 10}), effetune::generated::TuningMeterPluginParams::kHash, 1}};
   expect(analyzers.setSources(sources, &error), "all Visualizer analyzers configure");
   std::array<std::array<float, 1024>, 8> audio;
   std::array<float *, 8> pointers{};
@@ -217,11 +272,29 @@ void testOutputAnalyzers() {
   std::vector<std::uint8_t> packet(OutputAnalyzers::kTelemetryBytes);
   std::unordered_set<std::uint32_t> seen;
   bool seenNotes = false, seenChords = false;
+  std::uint32_t previousNoteFrame = 0, previousBeatTicks = 0;
+  std::map<std::uint32_t, std::uint64_t> identities;
+  std::uint64_t noteSource = 0, rhythmSource = 0;
   for (int block = 0; block < 100; ++block) {
+    const bool drums = block < 50 || block >= 75;
+    if (block == 50 || block == 75) {
+      auto updated = sources;
+      updated[5].parameters = packedFixture(effetune::generated::NoteSpectrogramPluginParams{
+          60, 72, 1, 1, 1, block == 75 ? 1.f : 0.f});
+      updated[9].parameters = packedFixture(effetune::generated::RhythmAnalyzerPluginParams{
+          40, 240, 0, drums ? 1.f : 0.f});
+      expect(analyzers.setSources(updated, &error), "change note and rhythm display options");
+    }
     { effetune::allocation_guard::Scope guard;
       analyzers.process(pointers.data(), 8, 1024, 48000); }
     std::uint32_t dropped = 0;
-    const auto bytes = analyzers.readTelemetry(packet, dropped);
+    const auto bytes = analyzers.readTelemetry(packet, dropped, &identities);
+    if (block == 0) {
+      noteSource = identities.at(sources[5].tapId);
+      rhythmSource = identities.at(sources[9].tapId);
+    }
+    expect(identities.at(sources[5].tapId) == noteSource, "display options retain the note source");
+    expect(identities.at(sources[9].tapId) == rhythmSource, "display mode retains the rhythm source");
     expect(dropped == 0, "ordinary telemetry polling does not drop output");
     for (std::uint32_t offset = 0; offset + 16 <= bytes;) {
       const auto tap = u32(packet.data() + offset + 4);
@@ -234,6 +307,9 @@ void testOutputAnalyzers() {
       const auto payload = static_cast<std::uint32_t>(packet[offset + 12]) |
                            (static_cast<std::uint32_t>(packet[offset + 13]) << 8);
       if (tap == sources[5].tapId && packet[offset] == 24) {
+        const auto frame = u32(packet.data() + offset + 32);
+        expect(!seenNotes || frame > previousNoteFrame, "display options retain note history");
+        previousNoteFrame = frame;
         seenNotes = true;
         expect(packet[offset + 2] == 6 && payload == 9192,
                "Note/Guitar source forwards the current revision-rich note packet");
@@ -248,14 +324,26 @@ void testOutputAnalyzers() {
       if (tap == sources[9].tapId) {
         expect(packet[offset] == 28 && packet[offset + 2] == 5 && payload == 2024,
                "rhythm telemetry forwards current beat, preview, and drum layout");
-        expect(u32(packet.data() + offset + 16 + 1496) == 1,
-               "rhythm telemetry preserves the selected drum display mode");
+        expect(u32(packet.data() + offset + 16 + 1496) == (drums ? 1u : 0u),
+               "rhythm telemetry follows the selected band or drum display mode");
+        const auto ticks = u32(packet.data() + offset + 16 + 12);
+        expect(ticks >= previousBeatTicks, "display mode changes retain beat tracking history");
+        previousBeatTicks = ticks;
       }
+      if (tap == sources[10].tapId)
+        expect(packet[offset] == 39 && packet[offset + 2] == 1 && payload == 436,
+               "Tuning Meter forwards the reference and 100-bin histogram");
       offset += (16u + payload + 3u) & ~3u;
     }
   }
   expect(seen.size() == sources.size(), "every analyzer emits its reserved tap ID");
   expect(seenNotes && seenChords, "note and chord/key telemetry share the reserved output tap");
+  auto changedRange = sources[5];
+  changedRange.parameters[0] = 61;
+  expect(analyzers.setSources({changedRange}, &error), "change note range");
+  std::uint32_t rangeDrops = 0;
+  (void)analyzers.readTelemetry(packet, rangeDrops, &identities);
+  expect(identities.at(changedRange.tapId) != noteSource, "a new note range replaces the source");
   for (std::size_t channel = 0; channel < audio.size(); ++channel)
     for (const auto value : audio[channel])
       expect(value == static_cast<float>(channel + 1) * .05f, "analyzers never modify host output");
@@ -1310,8 +1398,8 @@ void testSwingTransport() {
   PipelineState pipeline;
   pipeline.plugins = {{1, "Swing", true}, {2, "Swing", true}};
   expect(engine->rebuild(pipeline, {
-      {1, "SwingPlugin", packedFixture(Swing{0, 0, 0}), Swing::kHash, {}, 0, {}},
-      {2, "SwingPlugin", packedFixture(Swing{12.5f, 0, 0}), Swing::kHash, {}, 0, {}}}, &error),
+      {1, "SwingPlugin", packedFixture(Swing{0, 0, 0, 0}), Swing::kHash, {}, 0, {}},
+      {2, "SwingPlugin", packedFixture(Swing{12.5f, 0, 0, 0}), Swing::kHash, {}, 0, {}}}, &error),
       "build delayed Swing");
   constexpr unsigned delay = 2 * 13440;
   expect(engine->pipelineLatency() == delay && engine->convolutionTailFrames() == 2 * 12480,
@@ -1367,7 +1455,7 @@ void testSwingTempoAndMeter() {
   PipelineState pipeline;
   pipeline.plugins = {{1, "Swing", true}};
   expect(engine->rebuild(pipeline, {
-      {1, "SwingPlugin", packedFixture(Swing{12.5f, 0, 0}), Swing::kHash, {}, 0, {}}}, &error),
+      {1, "SwingPlugin", packedFixture(Swing{12.5f, 0, 0, 0}), Swing::kHash, {}, 0, {}}}, &error),
       "build single Swing");
   constexpr unsigned flags = ET_HOST_TRANSPORT_PLAYING | ET_HOST_TRANSPORT_POSITION_VALID |
                              ET_HOST_TRANSPORT_TEMPO_VALID;
@@ -1462,7 +1550,7 @@ void testSwingAnalysisSharing() {
   expect(engine->rebuild(pipeline, {
       {1, "RhythmAnalyzerPlugin", packedFixture(Rhythm{40, 240, 0, 1}), Rhythm::kHash, {}, 0, {}},
       {2, "RhythmAnalyzerPlugin", packedFixture(Rhythm{60, 240, 0, 0}), Rhythm::kHash, {}, 0, {}},
-      {3, "SwingPlugin", packedFixture(Swing{12.5f, 0, 0}), Swing::kHash, {}, 0, {}},
+      {3, "SwingPlugin", packedFixture(Swing{12.5f, 0, 0, 0}), Swing::kHash, {}, 0, {}},
       {4, "VolumePlugin", {-6}, engine->kernels().at("VolumePlugin").paramsHash, {}, 0, {}}}, &error),
       "build Swing analysis routing");
   std::array<float, 128> left{}, right{};
@@ -1512,9 +1600,9 @@ void testNoteAnalysisSharing() {
     return result;
   };
   std::vector<RuntimePlugin> plugins{
-      runtime(1, "NoteSpectrogramPlugin", packedFixture(effetune::generated::NoteSpectrogramPluginParams{28, 91, 1, 0})),
+      runtime(1, "NoteSpectrogramPlugin", packedFixture(effetune::generated::NoteSpectrogramPluginParams{28, 91, 1, 0, 0, 0})),
       runtime(2, "SFZNotePlayerPlugin", packedFixture(sfzDefaults())),
-      runtime(3, "VolumePlugin", {0}), runtime(4, "NoteSpectrogramPlugin", packedFixture(effetune::generated::NoteSpectrogramPluginParams{29, 91, 1, 0})),
+      runtime(3, "VolumePlugin", {0}), runtime(4, "NoteSpectrogramPlugin", packedFixture(effetune::generated::NoteSpectrogramPluginParams{29, 91, 1, 0, 0, 0})),
       runtime(5, "RhythmAnalyzerPlugin", packedFixture(effetune::generated::RhythmAnalyzerPluginParams{60, 180, 0, 0})), runtime(6, "LevelMeterPlugin", {})};
   const PluginState note{1, "Note Spectrogram", true}, sfz{2, "SFZ Note Player", true};
   PipelineState pipeline;
@@ -1602,8 +1690,8 @@ void testNoteAnalysisSharing() {
     time += 128.0 / 48000.0;
   }
   route({note, sfz}, 1);
-  const auto changedRange = packedFixture(effetune::generated::NoteSpectrogramPluginParams{29, 91, 1, 0});
-  const auto restoredRange = packedFixture(effetune::generated::NoteSpectrogramPluginParams{28, 91, 1, 0});
+  const auto changedRange = packedFixture(effetune::generated::NoteSpectrogramPluginParams{29, 91, 1, 0, 0, 0});
+  const auto restoredRange = packedFixture(effetune::generated::NoteSpectrogramPluginParams{28, 91, 1, 0, 0, 0});
   expect(engine->updateParameters(1, changedRange, plugins[0].paramsHash), "update source MIDI range");
   render(0);
   auto commands = std::make_unique<AudioCommandQueue>();
@@ -1825,6 +1913,7 @@ int main() {
   try {
     testDeferredBassLatency();
     testJustIntonationLatency();
+    testSpeakerVirtualizerTail();
     testOutputAnalyzers();
     testTelemetrySourceLifetimes();
     testCustomMeterAndLongScope();

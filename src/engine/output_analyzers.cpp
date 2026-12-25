@@ -2,19 +2,22 @@
 
 #include "engine.h"
 #include "effetune/abi.h"
+#include "NoteSpectrogramPluginParams.h"
+#include "RhythmAnalyzerPluginParams.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <unordered_set>
 
 namespace effetune::vst {
 namespace {
-constexpr std::array<std::string_view, 10> kAnalyzerTypes{
+constexpr std::array<std::string_view, 11> kAnalyzerTypes{
     "SpectrumAnalyzerPlugin", "SpectrogramPlugin", "OscilloscopePlugin",
     "StereoMeterPlugin", "LevelMeterPlugin", "NoteSpectrogramPlugin", "ChromaSpiralPlugin",
-    "PhaseSelectEqPlugin", "AnalogMeterPlugin", "RhythmAnalyzerPlugin"};
+    "PhaseSelectEqPlugin", "AnalogMeterPlugin", "RhythmAnalyzerPlugin", "TuningMeterPlugin"};
 constexpr std::array<std::string_view, 26> kChannels{
     "", "L", "R", "1", "2", "3", "4", "5", "6", "7", "8", "9",
     "10", "11", "12", "13", "14", "15", "16", "34", "56", "78",
@@ -91,6 +94,30 @@ bool OutputAnalyzers::configure(std::string *error) {
       setError(error, "Unable to prepare output analysis");
       return false;
     }
+  }
+  // The upstream Visualizer retains the tracker and source identity when
+  // only note display options or the rhythm display mode change.
+  using Notes = generated::NoteSpectrogramPluginParams;
+  using Rhythm = generated::RhythmAnalyzerPluginParams;
+  for (auto &entry : storage.instances) {
+    auto &current = entry.source;
+    std::ptrdiff_t displayStart;
+    if (current.type == "NoteSpectrogramPlugin" && current.parameters.size() == Notes::kFloatCount)
+      displayStart = offsetof(Notes, pitchDisplay) / sizeof(float);
+    else if (current.type == "RhythmAnalyzerPlugin" && current.parameters.size() == Rhythm::kFloatCount)
+      displayStart = offsetof(Rhythm, displayMode) / sizeof(float);
+    else
+      continue;
+    const auto next = std::find_if(sources_.begin(), sources_.end(),
+                                   [&](const auto &source) { return source.tapId == current.tapId; });
+    if (next == sources_.end() || current.type != next->type || current.channel != next->channel ||
+        current.gain != next->gain || current.paramsHash != next->paramsHash ||
+        next->parameters.size() != current.parameters.size() || current.parameters == next->parameters ||
+        !std::equal(current.parameters.begin(), current.parameters.begin() + displayStart,
+                    next->parameters.begin())) continue;
+    if (storage.engine->setInstanceParams(entry.instance, next->parameters.data(),
+            static_cast<std::uint32_t>(next->parameters.size()), next->paramsHash, 0) == ET_OK)
+      current.parameters = next->parameters;
   }
   // Preserve history and telemetry sequence for every unchanged source.
   if (std::any_of(storage.instances.begin(), storage.instances.end(),

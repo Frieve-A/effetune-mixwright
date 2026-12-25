@@ -97,11 +97,16 @@ const requiredFiles = [
   'js/startup.js',
   'THIRD-PARTY-NOTICES.txt',
   'plugins/plugins.txt',
+  'plugins/analyzer/tuning_meter.js',
+  'plugins/eq/harmonic_eq.css',
+  'plugins/eq/harmonic_eq.js',
   'plugins/lofi/vinyl_simulator.css',
   'plugins/lofi/vinyl_simulator.js',
   'plugins/modulation/mode_swap.js',
+  'plugins/modulation/pitch_correction.js',
   'plugins/modulation/swing.js',
   'plugins/reverb/room_tuning_reverb.js',
+  'plugins/saturation/f0_saturation.js',
   'plugins/spatial/speaker_virtualizer.css',
   'plugins/spatial/speaker_virtualizer.js',
   'js/ir-library/room-tuning-ir.js',
@@ -331,9 +336,13 @@ if (/\b(?:NetworkSendPlugin|NetworkReceivePlugin)\b/.test(pluginList)) {
   throw new Error('The VST effect catalog exposes desktop-only Live Audio Send/Receive');
 }
 for (const entry of [
+  'analyzer/tuning_meter: Tuning Meter | Analyzer | TuningMeterPlugin',
+  'eq/harmonic_eq: Harmonic EQ | EQ | HarmonicEQPlugin | css',
   'modulation/mode_swap: Mode Swap | Modulation | ModeSwapPlugin',
+  'modulation/pitch_correction: Pitch Correction | Modulation | PitchCorrectionPlugin',
   'modulation/swing: Swing | Modulation | SwingPlugin',
   'reverb/room_tuning_reverb: Room Tuning Reverb | Reverb | RoomTuningReverbPlugin',
+  'saturation/f0_saturation: F0 Saturation | Saturation | F0SaturationPlugin',
   'spatial/speaker_virtualizer: Speaker Virtualizer | Spatial | SpeakerVirtualizerPlugin | css'
 ]) {
   if (!pluginList.split(/\r?\n/).includes(entry)) {

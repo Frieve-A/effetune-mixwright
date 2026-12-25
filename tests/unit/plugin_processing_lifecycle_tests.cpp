@@ -6,6 +6,7 @@
 #include "../../external/effetune/dsp/generated/cpp/MultiChannelPanelPluginParams.h"
 #include "../../external/effetune/dsp/generated/cpp/SFZNotePlayerPluginParams.h"
 #include "../../external/effetune/dsp/generated/cpp/SwingPluginParams.h"
+#include "../../external/effetune/dsp/generated/cpp/SpeakerVirtualizerPluginParams.h"
 #include "../../external/effetune/dsp/generated/cpp/SoundFontPlayerPluginParams.h"
 #include "../../external/effetune/dsp/generated/cpp/IRReverbPluginParams.h"
 #include "../../external/effetune/dsp/plugins/others/sfz_note_player/bank.h"
@@ -6576,6 +6577,41 @@ void testContextualExecutionAdmissionSurvivesEngineContextChanges() {
          "terminate contextual execution-admission test");
 }
 
+void testSpeakerLayoutAdmission() {
+  auto processor = std::make_unique<EffeTuneProcessor>();
+  expect(processor->initialize(nullptr) == kResultOk, "initialize speaker layout admission");
+  auto processSetup = setup(48000.0, 64);
+  expect(processor->setupProcessing(processSetup) == kResultOk, "prepare stereo admission");
+  const auto hash = std::to_string(effetune::generated::SpeakerVirtualizerPluginParams::kHash);
+  const auto installed = choc::json::parse(processor->handleUiMessage(
+      std::string{R"({"type":"pipeline/rebuild","payload":{"plugins":[)"}
+      + R"({"id":301,"type":"SpeakerVirtualizerPlugin","channel":"A","parameters":{"ly":"5.1"},)"
+        R"("wasmParams":[128,16,100,0,6,3,17,4,0.5,0],"wasmParamsHash":)" + hash +
+        R"(,"executionCapabilities":{"supportedChannelModes":["all"],"minimumChannelCount":6}},)"
+        R"({"id":302,"type":"SpeakerVirtualizerPlugin","channel":"A","parameters":{"ly":"9.1.6"},)"
+        R"("wasmParams":[128,16,100,0,16,3,21841,4,0.5,0],"wasmParamsHash":)" + hash +
+        R"(,"executionCapabilities":{"supportedChannelModes":["all"],"minimumChannelCount":16}}]}})"));
+  expect(installed["ok"].getWithDefault<bool>(false) &&
+             findExecutionState(installed, 301)["reason"].getWithDefault<std::string>({}) ==
+                 "unsupportedChannelMode" &&
+             findExecutionState(installed, 302)["reason"].getWithDefault<std::string>({}) ==
+                 "unsupportedChannelMode",
+         "stereo retains both wider speaker layouts in contextual bypass");
+  for (auto arrangement : {SpeakerArr::k51, SpeakerArr::kStereo}) {
+    SpeakerArrangement input = arrangement, output = arrangement;
+    expect(processor->setBusArrangements(&input, 1, &output, 1) == kResultTrue,
+           "change host layout");
+    const auto context = hostInfo(*processor);
+    expect(findExecutionState(context, 301)["state"].getWithDefault<std::string>({}) ==
+               (arrangement == SpeakerArr::k51 ? "active" : "bypassed") &&
+               findExecutionState(context, 302)["state"].getWithDefault<std::string>({}) ==
+                   "bypassed" &&
+               PluginProcessorTestAccess::runtimePluginCount(*processor, 302u) == 1u,
+           "host layout changes restore only the supported runtime and retain wider layouts");
+  }
+  expect(processor->terminate() == kResultOk, "terminate speaker layout admission");
+}
+
 void testConcurrentHostContextChangeWinsPluginUpdateAdmission() {
   constexpr std::uint32_t pluginId = 321;
   auto processor = std::make_unique<EffeTuneProcessor>();
@@ -12326,7 +12362,7 @@ void testSwingHostTail() {
   };
   expect(request(R"({"type":"os/set","payload":{"factor":2,"phase":"linear","quality":"medium"}})"),
          "oversample Swing");
-  expect(request(std::string{R"({"type":"pipeline/rebuild","payload":{"plugins":[{"id":55,"type":"SwingPlugin","name":"Swing","enabled":true,"parameters":{},"wasmParams":[12.5,0,0],"wasmParamsHash":)"} +
+  expect(request(std::string{R"({"type":"pipeline/rebuild","payload":{"plugins":[{"id":55,"type":"SwingPlugin","name":"Swing","enabled":true,"parameters":{},"wasmParams":[12.5,0,0,0],"wasmParamsHash":)"} +
                  std::to_string(effetune::generated::SwingPluginParams::kHash) + "}]}}"),
          "install Swing");
   const auto latency = processor->getLatencySamples();
@@ -12401,6 +12437,7 @@ int main() {
     testSfzEventDetectionRefreshesHostLatency();
     testSwingHostTail();
     testContextualExecutionAdmissionSurvivesEngineContextChanges();
+    testSpeakerLayoutAdmission();
     testConcurrentHostContextChangeWinsPluginUpdateAdmission();
     testOversamplingFailureRestoresPreviousPlayableGeneration();
     testStoppedTransportFallbackAndDiscontinuities();
