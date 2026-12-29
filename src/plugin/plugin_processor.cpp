@@ -1321,6 +1321,7 @@ void EffeTuneProcessor::publishControllerWriteHandoffLocked(
   auto &handoff = controllerWriteHandoffs_[index];
   const auto sequence = handoff.sequence.load(std::memory_order_relaxed);
   handoff.sequence.store(sequence + 1u, std::memory_order_release);
+  std::atomic_thread_fence(std::memory_order_release);
   handoff.normalizedBits.store(std::bit_cast<std::uint64_t>(normalized),
                                std::memory_order_relaxed);
   handoff.authorityGeneration.store(authorityGeneration,
@@ -1350,7 +1351,8 @@ void EffeTuneProcessor::ingestControllerWriteHandoffs() noexcept {
         handoff.normalizedBits.load(std::memory_order_relaxed);
     const auto authorityGeneration =
         handoff.authorityGeneration.load(std::memory_order_relaxed);
-    const auto second = handoff.sequence.load(std::memory_order_acquire);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const auto second = handoff.sequence.load(std::memory_order_relaxed);
     if (first != second) {
       consumedEveryWrite = false;
       continue;
