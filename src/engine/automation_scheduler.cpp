@@ -241,7 +241,8 @@ struct AutomationScheduler::Impl {
       const auto active = slot.pendingActive.load(std::memory_order_relaxed);
       const auto forcedThroughSequence =
           slot.forcedThroughSequence.load(std::memory_order_relaxed);
-      const auto second = slot.pendingSequence.load(std::memory_order_acquire);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      const auto second = slot.pendingSequence.load(std::memory_order_relaxed);
       if (first != second) {
         continue;
       }
@@ -287,6 +288,7 @@ struct AutomationScheduler::Impl {
   void publish(Slot &slot, const double value) noexcept {
     const auto generation = ++publishGeneration;
     slot.publishedSequence.store(generation * 2u - 1u, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
     slot.publishedBits.store(std::bit_cast<std::uint64_t>(value),
                              std::memory_order_relaxed);
     slot.publishedSequence.store(generation * 2u, std::memory_order_release);
@@ -776,7 +778,8 @@ bool AutomationScheduler::readPublished(const std::uint32_t slot,
       continue;
     }
     const auto bits = state.publishedBits.load(std::memory_order_relaxed);
-    const auto second = state.publishedSequence.load(std::memory_order_acquire);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const auto second = state.publishedSequence.load(std::memory_order_relaxed);
     if (first == second && first != 0) {
       const auto generation = first / 2u;
       if (generation <= lastGeneration) {
